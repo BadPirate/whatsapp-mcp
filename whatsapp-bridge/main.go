@@ -43,6 +43,16 @@ var bridgeToken = os.Getenv("WHATSAPP_BRIDGE_TOKEN")
 // mediaDir is the only directory media may be sent from. Empty disables sending media.
 var mediaDir = os.Getenv("WHATSAPP_MEDIA_DIR")
 
+// spoolDir is where the MCP server writes files it was handed as base64, one private
+// folder each, removed after the send. It is allowed beside mediaDir, and works with
+// mediaDir unset. Both processes must agree on it (WHATSAPP_SPOOL_DIR).
+var spoolDir = func() string {
+	if d := os.Getenv("WHATSAPP_SPOOL_DIR"); d != "" {
+		return d
+	}
+	return filepath.Join(os.TempDir(), "whatsapp-mcp-spool")
+}()
+
 // logContent controls whether message text, captions and file names are written
 // to the logs. Off by default so chat content does not pile up in plain text;
 // set WHATSAPP_LOG_CONTENT=1 (or true/yes/on) to turn it on for debugging.
@@ -88,24 +98,29 @@ func safeChatDir(jid string) string {
 	return dir
 }
 
-// allowedMediaPath resolves p and returns it only if it lies inside mediaDir.
+// allowedMediaPath resolves p and returns it only if it lies inside mediaDir or spoolDir.
 func allowedMediaPath(p string) (string, error) {
-	if mediaDir == "" {
-		return "", fmt.Errorf("media sending is disabled: WHATSAPP_MEDIA_DIR is not set")
-	}
-	root, err := filepath.EvalSymlinks(mediaDir)
-	if err != nil {
-		return "", fmt.Errorf("cannot resolve WHATSAPP_MEDIA_DIR: %v", err)
-	}
 	real, err := filepath.EvalSymlinks(p)
 	if err != nil {
 		return "", fmt.Errorf("cannot resolve media path: %v", err)
 	}
-	rel, err := filepath.Rel(root, real)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("media path is outside WHATSAPP_MEDIA_DIR")
+	for _, dir := range []string{mediaDir, spoolDir} {
+		if dir == "" {
+			continue
+		}
+		root, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			continue
+		}
+		rel, err := filepath.Rel(root, real)
+		if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return real, nil
+		}
 	}
-	return real, nil
+	if mediaDir == "" {
+		return "", fmt.Errorf("media sending is disabled: WHATSAPP_MEDIA_DIR is not set")
+	}
+	return "", fmt.Errorf("media path is outside WHATSAPP_MEDIA_DIR")
 }
 
 // requireToken rejects requests without the shared secret or without a JSON content type.
