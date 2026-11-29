@@ -29,6 +29,7 @@ class SendBase64Tests(unittest.TestCase):
         self.post = Mock(side_effect=post)
         for p in (
             patch.object(whatsapp, "MEDIA_DIR", self.dir.name),
+            patch.object(whatsapp, "SPOOL_DIR", os.path.join(self.dir.name, "spool")),
             patch.object(whatsapp, "BRIDGE_TOKEN", "t" * 32),
             patch.object(whatsapp.requests, "post", self.post),
         ):
@@ -37,7 +38,8 @@ class SendBase64Tests(unittest.TestCase):
         self.addCleanup(self.dir.cleanup)
 
     def left_over(self):
-        return os.listdir(self.dir.name)
+        spool = os.path.join(self.dir.name, "spool")
+        return [n for n in os.listdir(self.dir.name) if n != "spool"] + (os.listdir(spool) if os.path.isdir(spool) else [])
 
     def test_bytes_are_sent_under_their_name_and_removed(self):
         ok, msg, mid = whatsapp.send_file_full("123", caption="hi", media_base64=b64(), filename="photo.png")
@@ -98,11 +100,22 @@ class SendBase64Tests(unittest.TestCase):
         self.assertTrue(ok, msg)
         self.assertEqual(self.seen["bytes"], PNG)
 
-    def test_no_media_dir_refuses(self):
+    def test_no_media_dir_still_sends_base64_from_a_private_temp_folder(self):
         with patch.object(whatsapp, "MEDIA_DIR", ""):
-            ok, msg, _ = whatsapp.send_file_full("123", media_base64=b64(), filename="a.png")
+            ok, msg, mid = whatsapp.send_file_full("123", media_base64=b64(), filename="a.png")
+        self.assertTrue(ok, msg)
+        self.assertEqual(mid, "3EB0")
+        self.assertEqual(self.seen["bytes"], PNG)
+        self.assertTrue(self.seen["payload"]["media_path"].startswith(os.path.join(self.dir.name, "spool") + os.sep))
+        self.assertEqual(oct(os.stat(os.path.join(self.dir.name, "spool")).st_mode & 0o777), "0o700")
+        self.assertEqual(self.left_over(), [])
+
+    def test_a_path_is_still_refused_without_media_dir(self):
+        with patch.object(whatsapp, "MEDIA_DIR", ""):
+            ok, msg, _ = whatsapp.send_file_full("123", media_path="/etc/hostname")
         self.assertFalse(ok)
         self.assertIn("WHATSAPP_MEDIA_DIR", msg)
+        self.post.assert_not_called()
 
     def test_audio_ogg_is_sent_as_is_and_removed(self):
         ok, msg, mid = whatsapp.send_audio_message_full("123", media_base64=b64(b"OggS" + b"0" * 20), filename="v.ogg")

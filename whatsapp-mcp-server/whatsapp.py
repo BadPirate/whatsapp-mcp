@@ -3,6 +3,7 @@ import binascii
 import contextlib
 import mimetypes
 import shutil
+import stat
 import sqlite3
 import sys
 import tempfile
@@ -32,13 +33,32 @@ def _post(url: str, payload: dict) -> requests.Response:
     return requests.post(url, json=payload, headers={"X-Bridge-Token": BRIDGE_TOKEN}, timeout=BRIDGE_TIMEOUT)
 
 
-def _inside_media_dir(path: str) -> bool:
-    """True only for an absolute path that resolves inside MEDIA_DIR (symlinks resolved)."""
-    if not MEDIA_DIR or not os.path.isabs(path):
+# Where media_base64 content is written for the send (the bridge allows it beside MEDIA_DIR).
+# Needs no WHATSAPP_MEDIA_DIR; the bridge must use the same folder (WHATSAPP_SPOOL_DIR).
+SPOOL_DIR = os.environ.get("WHATSAPP_SPOOL_DIR") or os.path.join(tempfile.gettempdir(), "whatsapp-mcp-spool")
+
+
+def _inside(root: str, path: str) -> bool:
+    if not root or not os.path.isabs(path):
         return False
-    root = os.path.realpath(MEDIA_DIR)
+    root = os.path.realpath(root)
     real = os.path.realpath(path)
     return os.path.commonpath([root, real]) == root
+
+
+def _inside_media_dir(path: str) -> bool:
+    """True only for an absolute path that resolves inside MEDIA_DIR or the spool folder (symlinks resolved)."""
+    return _inside(MEDIA_DIR, path) or _inside(SPOOL_DIR, path)
+
+
+def _spool_root() -> str:
+    """The private folder under which each base64 file gets a folder of its own."""
+    os.makedirs(SPOOL_DIR, mode=0o700, exist_ok=True)
+    st = os.lstat(SPOOL_DIR)
+    if not stat.S_ISDIR(st.st_mode) or (hasattr(os, "getuid") and st.st_uid != os.getuid()):
+        raise MediaInputError("the spool folder for media_base64 is not a folder of this user")
+    os.chmod(SPOOL_DIR, 0o700)
+    return SPOOL_DIR
 
 # Largest file accepted as base64 content (decoded bytes). The bridge reads the whole
 # file into memory and WhatsApp itself caps documents at about 100 MB.
@@ -68,14 +88,13 @@ def _media_filename(filename: str, mime_type: str) -> str:
 @contextlib.contextmanager
 def _media_source(media_path: str, media_base64: str, filename: str, mime_type: str):
     """Yield the path of the file to send: media_path as given, or media_base64 written to a
-    private folder inside MEDIA_DIR that is removed afterwards. Exactly one of the two."""
+    private temp folder (SPOOL_DIR) that is removed afterwards, with no need for MEDIA_DIR.
+    Exactly one of the two."""
     if bool(media_path) == bool(media_base64):
         raise MediaInputError("Give exactly one of media_path and media_base64")
     if media_path:
         yield media_path
         return
-    if not MEDIA_DIR or not os.path.isdir(MEDIA_DIR):
-        raise MediaInputError("media sending is disabled: WHATSAPP_MEDIA_DIR is not set or missing")
     name = _media_filename(filename, mime_type)
     text = media_base64.strip()
     if text.startswith("data:"):
@@ -90,7 +109,7 @@ def _media_source(media_path: str, media_base64: str, filename: str, mime_type: 
         raise MediaInputError("media_base64 is empty")
     if len(data) > MAX_MEDIA_BYTES:
         raise MediaInputError(f"media_base64 is larger than the {MAX_MEDIA_BYTES // (1024 * 1024)} MiB limit")
-    folder = tempfile.mkdtemp(prefix=".pcp-", dir=MEDIA_DIR)  # mode 0700, random name
+    folder = tempfile.mkdtemp(prefix=".pcp-", dir=_spool_root())  # mode 0700, random name
     try:
         path = os.path.join(folder, name)
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -1091,7 +1110,7 @@ def send_audio_message_full(recipient: str, media_path: str = "", media_base64: 
                 return False, f"Media file not found: {path}", ""
             if not path.endswith(".ogg"):
                 try:
-                    converted_path = audio.convert_to_opus_ogg_temp(path, directory=MEDIA_DIR)
+                    converted_path = audio.convert_to_opus_ogg_temp(path, directory=os.path.dirname(path))
                     path = converted_path
                 except Exception as e:
                     return False, f"Error converting file to opus ogg. You likely need to install ffmpeg: {str(e)}", ""

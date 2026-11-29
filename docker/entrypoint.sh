@@ -4,6 +4,9 @@
 set -euo pipefail
 : "${WHATSAPP_BRIDGE_TOKEN:?WHATSAPP_BRIDGE_TOKEN must be set}"
 
+# Both processes agree on where media_base64 files are written for a send.
+export WHATSAPP_SPOOL_DIR="${WHATSAPP_SPOOL_DIR:-/tmp/whatsapp-mcp-spool}"
+
 cd /app/whatsapp-bridge
 ./whatsapp-bridge &
 BRIDGE=$!
