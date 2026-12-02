@@ -1261,3 +1261,29 @@ def download_media(message_id: str, chat_jid: str) -> Optional[str]:
     except Exception as e:
         print(f"Unexpected error: {str(e)}", file=sys.stderr)
         return None
+
+
+def read_downloaded_media(path: str) -> Tuple[bytes, str, str]:
+    """Read a file the bridge downloaded; return (content, mime_type, file name).
+
+    Raises MediaInputError when the file is missing, is not a plain file or is larger than
+    MAX_MEDIA_BYTES (WHATSAPP_MAX_MEDIA_BYTES); the size is checked before anything is read.
+    """
+    try:
+        st = os.lstat(path)
+    except OSError:
+        raise MediaInputError("the downloaded file cannot be read from here")
+    if not stat.S_ISREG(st.st_mode):
+        raise MediaInputError("the downloaded file is not a plain file")
+    limit_text = f"over the {MAX_MEDIA_BYTES // (1024 * 1024)} MiB limit (WHATSAPP_MAX_MEDIA_BYTES)"
+    if st.st_size > MAX_MEDIA_BYTES:
+        raise MediaInputError(f"the file is {limit_text}")
+    with open(path, "rb") as f:
+        data = f.read(MAX_MEDIA_BYTES + 1)
+    if len(data) > MAX_MEDIA_BYTES:
+        raise MediaInputError(f"the file is {limit_text}")
+    name = os.path.basename(path)
+    mime_type = mimetypes.guess_type(name)[0] or "application/octet-stream"
+    if name.lower().endswith(".ogg"):
+        mime_type = "audio/ogg"
+    return data, mime_type, name
