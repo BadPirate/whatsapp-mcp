@@ -259,7 +259,7 @@ Claude can access the following tools to interact with WhatsApp:
 - **send_message**: Send a WhatsApp message to a specified phone number or group JID
 - **send_file**: Send a file (image, video, raw audio, document) to a specified recipient
 - **send_audio_message**: Send an audio file as a WhatsApp voice message (requires the file to be an .ogg opus file or ffmpeg must be installed)
-- **download_media**: Download media from a WhatsApp message and get the local file path
+- **download_media**: Download media from a WhatsApp message and get the file itself (and its local path)
 
 ### Contact names
 
@@ -286,6 +286,8 @@ You can send various media types to your WhatsApp contacts:
 #### Media Downloading
 
 By default, just the metadata of the media is stored in the local database. The message will indicate that media was sent. To access this media you need to use the download_media tool which takes the `message_id` and `chat_jid` (which are shown when printing messages containing the meda), this downloads the media and then returns the file path which can be then opened or passed to another tool.
+
+`download_media` also returns the file's content, so a client that cannot reach the machine the server runs on (an MCP gateway, a container) still gets the file. The answer has the usual JSON (`success`, `message`, `file_path`) plus `content_included`, `mime_type`, `size` and `filename`, and an MCP embedded resource (`type: "resource"`) with the file as a base64 `blob`, its `mimeType` and a `whatsapp-media:///<message id>/<file name>` URI. Pass `include_content: false` to get only the path, as before. `WHATSAPP_MAX_MEDIA_BYTES` (the same limit as for sending, 64 MiB by default) bounds the content: a larger file is still saved, and the answer has its path, `content_included: false` and a `content_note`.
 
 ## Technical Details
 

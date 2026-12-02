@@ -1,7 +1,10 @@
+import base64
+import json
 import os
+from urllib.parse import quote
 from typing import Annotated, List, Dict, Any, Optional
 from mcp.server.mcpserver import MCPServer
-from mcp.types import ToolAnnotations
+from mcp.types import BlobResourceContents, CallToolResult, EmbeddedResource, TextContent, ToolAnnotations
 from pydantic import Field
 from whatsapp import Chat, Contact, MessageContext
 from whatsapp import (
@@ -17,6 +20,8 @@ from whatsapp import (
     send_file_full as whatsapp_send_file,
     send_audio_message_full as whatsapp_audio_voice_message,
     download_media as whatsapp_download_media,
+    read_downloaded_media,
+    MediaInputError,
     react_to_message as whatsapp_react_to_message,
     list_contacts as whatsapp_list_contacts,
     check_numbers_on_whatsapp as whatsapp_check_numbers,
@@ -347,29 +352,56 @@ def send_audio_message(
     return _sent(success, status_message, message_id)
 
 @mcp.tool()
-def download_media(message_id: str, chat_jid: str) -> Dict[str, Any]:
-    """Download media from a WhatsApp message and get the local file path.
-    
+def download_media(
+    message_id: str,
+    chat_jid: str,
+    include_content: Annotated[
+        bool,
+        Field(description="Also return the file itself as an embedded resource (default true). False returns only the path."),
+    ] = True,
+) -> Annotated[CallToolResult, Dict[str, Any]]:
+    """Download media from a WhatsApp message and get the file itself.
+
+    The answer holds the file as an embedded resource (base64 blob, mime type, name), so a client
+    that cannot reach this machine's disk still gets the file, and the JSON fields success,
+    message, file_path, content_included, mime_type, size and filename. A file over
+    WHATSAPP_MAX_MEDIA_BYTES (64 MiB by default) is saved but not embedded: only the path comes
+    back, with content_included false and a content_note.
+
     Args:
         message_id: The ID of the message containing the media
         chat_jid: The JID of the chat containing the message
-    
-    Returns:
-        A dictionary containing success status, a status message, and the file path if successful
+        include_content: Set false to get only the local file path, as before
     """
     file_path = whatsapp_download_media(message_id, chat_jid)
-    
-    if file_path:
-        return {
-            "success": True,
-            "message": "Media downloaded successfully",
-            "file_path": file_path
-        }
+
+    if not file_path:
+        data: Dict[str, Any] = {"success": False, "message": "Failed to download media"}
+        return CallToolResult(content=[TextContent(type="text", text=json.dumps(data, indent=2))], structured_content={"result": data})
+
+    data = {"success": True, "message": "Media downloaded successfully", "file_path": file_path}
+    blocks: List[Any] = []
+    if include_content:
+        try:
+            content, mime_type, name = read_downloaded_media(file_path)
+        except MediaInputError as e:
+            data["content_included"] = False
+            data["content_note"] = str(e)
+        else:
+            data.update(content_included=True, mime_type=mime_type, size=len(content), filename=name)
+            blocks.append(
+                EmbeddedResource(
+                    type="resource",
+                    resource=BlobResourceContents(
+                        uri=f"whatsapp-media:///{quote(message_id, safe='')}/{quote(name, safe='')}",
+                        mime_type=mime_type,
+                        blob=base64.b64encode(content).decode("ascii"),
+                    ),
+                )
+            )
     else:
-        return {
-            "success": False,
-            "message": "Failed to download media"
-        }
+        data["content_included"] = False
+    return CallToolResult(content=[TextContent(type="text", text=json.dumps(data, indent=2)), *blocks], structured_content={"result": data})
 
 @send_tool()
 def react_to_message(message_id: str, chat_jid: str, emoji: str) -> Dict[str, Any]:
