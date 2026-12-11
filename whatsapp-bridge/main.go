@@ -429,6 +429,18 @@ func unwrapMessage(msg *waProto.Message) *waProto.Message {
 			msg = msg.GetGroupMentionedMessage().GetMessage()
 		case msg.GetLottieStickerMessage().GetMessage() != nil:
 			msg = msg.GetLottieStickerMessage().GetMessage()
+		// The HD copy of a photo or video (sent after the quick one) and a
+		// motion photo's video arrive as an AssociatedChildMessage; a spoiler
+		// and a message forwarded from a bot wrap theirs the same way
+		// (kaperkunde/pcp#219).
+		case msg.GetAssociatedChildMessage().GetMessage() != nil:
+			msg = msg.GetAssociatedChildMessage().GetMessage()
+		case msg.GetSpoilerMessage().GetMessage() != nil:
+			msg = msg.GetSpoilerMessage().GetMessage()
+		case msg.GetBotForwardedMessage().GetMessage() != nil:
+			msg = msg.GetBotForwardedMessage().GetMessage()
+		case msg.GetAudioStickerMessage().GetMessage() != nil:
+			msg = msg.GetAudioStickerMessage().GetMessage()
 		default:
 			return msg
 		}
@@ -443,7 +455,23 @@ func unwrapMessage(msg *waProto.Message) *waProto.Message {
 // Conversation and ExtendedTextMessage were read, such a message was stored
 // with an empty content column — indistinguishable from an image sent with no
 // words at all. Audio messages have no caption field in the protocol.
+//
+// A message associated with another (an HD copy, a motion photo's video) says
+// so in front of its own words, so it is not read as a new photo.
 func extractTextContent(msg *waProto.Message) string {
+	note := associationNote(msg)
+	text := extractMessageText(msg)
+	switch {
+	case note == "":
+		return text
+	case text == "":
+		return note
+	default:
+		return note + " " + text
+	}
+}
+
+func extractMessageText(msg *waProto.Message) string {
 	msg = unwrapMessage(msg)
 	if msg == nil {
 		return ""
@@ -466,8 +494,20 @@ func extractTextContent(msg *waProto.Message) string {
 	if vid := msg.GetVideoMessage(); vid != nil {
 		return vid.GetCaption()
 	}
+	if vid := msg.GetPtvMessage(); vid != nil {
+		return vid.GetCaption()
+	}
+	if img := msg.GetInstantImageMessage(); img != nil {
+		return img.GetCaption()
+	}
 	if doc := msg.GetDocumentMessage(); doc != nil {
 		return doc.GetCaption()
+	}
+
+	// An album's header carries no media: its photos and videos follow as
+	// messages of their own (kaperkunde/pcp#219).
+	if a := msg.GetAlbumMessage(); a != nil {
+		return albumText(a)
 	}
 
 	// Replies to buttons and lists, and the bodies of button, list and
@@ -502,6 +542,14 @@ func extractTextContent(msg *waProto.Message) string {
 	}
 	if i := msg.GetInteractiveMessage(); i != nil {
 		if t := i.GetBody().GetText(); t != "" {
+			return t
+		}
+	}
+	if tm := msg.GetTemplateMessage(); tm != nil {
+		if t := tm.GetHydratedTemplate().GetHydratedContentText(); t != "" {
+			return t
+		}
+		if t := tm.GetHydratedFourRowTemplate().GetHydratedContentText(); t != "" {
 			return t
 		}
 	}
@@ -948,8 +996,18 @@ func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, 
 			img.GetURL(), img.GetMediaKey(), img.GetFileSHA256(), img.GetFileEncSHA256(), img.GetFileLength()
 	}
 
-	// Check for video message
-	if vid := msg.GetVideoMessage(); vid != nil {
+	// A photo taken in the camera's quick mode is an image like any other.
+	if img := msg.GetInstantImageMessage(); img != nil {
+		return "image", "image_" + time.Now().Format("20060102_150405") + ".jpg",
+			img.GetURL(), img.GetMediaKey(), img.GetFileSHA256(), img.GetFileEncSHA256(), img.GetFileLength()
+	}
+
+	// A round video note (ptv) is a video like any other.
+	vid := msg.GetVideoMessage()
+	if vid == nil {
+		vid = msg.GetPtvMessage()
+	}
+	if vid != nil {
 		return "video", "video_" + time.Now().Format("20060102_150405") + ".mp4",
 			vid.GetURL(), vid.GetMediaKey(), vid.GetFileSHA256(), vid.GetFileEncSHA256(), vid.GetFileLength()
 	}
@@ -1046,14 +1104,19 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 					msg.Info.ID, chatJID, strings.Join(fields, ", "))
 			}
 		}
-		// A person's message of a shape not understood yet is kept as a
-		// placeholder, so it is never missing without a trace; protocol
-		// plumbing (key distribution, app state, history notices) is not.
-		if !hasUserVisiblePayload(msg.Message) {
+		// A person's message of a shape not understood yet is kept, so it is
+		// never missing without a trace: as the text found anywhere in it, or
+		// as a placeholder naming its fields, for which the phone is asked
+		// for its own copy. Protocol plumbing (key distribution, app state,
+		// history notices) is not kept.
+		var store bool
+		content, placeholder, store = unreadableContent(msg.Message)
+		if !store {
 			return
 		}
-		content = "[unsupported message]"
-		placeholder = true
+		if placeholder && msg.UnavailableRequestID == "" {
+			requestFromPhone(client, msg.Info.Chat, msg.Info.Sender, msg.Info.ID, logger)
+		}
 	}
 
 	// Store message in database
@@ -1523,6 +1586,7 @@ func main() {
 		case *events.Connected:
 			logger.Infof("Connected to WhatsApp")
 			go mergeKnownPNChats(client, messageStore, logger)
+			go rerequestRecentUnsupported(client, messageStore, logger)
 
 		case *events.LoggedOut:
 			logger.Warnf("Device logged out, please scan QR code to log in again")
@@ -1756,11 +1820,11 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 				// message is never missing without a trace.
 				placeholder := false
 				if content == "" && mediaType == "" {
-					if !hasUserVisiblePayload(msg.Message.Message) {
+					var store bool
+					content, placeholder, store = unreadableContent(msg.Message.Message)
+					if !store {
 						continue
 					}
-					content = "[unsupported message]"
-					placeholder = true
 				}
 
 				// Determine sender
