@@ -1119,13 +1119,21 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 		}
 	}
 
+	// A copy the phone sent back for a placeholder (UnavailableRequestID set)
+	// can carry a time other than when the message arrived; the placeholder's
+	// is kept, so the message stays where it was in the chat.
+	timestamp := msg.Info.Timestamp
+	if msg.UnavailableRequestID != "" {
+		timestamp = messageStore.placeholderTime(msg.Info.ID, chatJID, timestamp)
+	}
+
 	// Store message in database
 	err = messageStore.storeMessage(
 		msg.Info.ID,
 		chatJID,
 		sender,
 		content,
-		msg.Info.Timestamp,
+		timestamp,
 		msg.Info.IsFromMe,
 		mediaType,
 		filename,

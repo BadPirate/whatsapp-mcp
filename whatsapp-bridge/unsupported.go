@@ -264,6 +264,17 @@ func (store *MessageStore) unsupportedToRerequest(now time.Time) ([]rerequest, e
 	return out, rows.Err()
 }
 
+// placeholderTime is the time of the placeholder stored for a message, or
+// fallback when there is none.
+func (store *MessageStore) placeholderTime(id, chatJID string, fallback time.Time) time.Time {
+	var ts time.Time
+	if err := store.db.QueryRow(`SELECT timestamp FROM messages WHERE id = ? AND chat_jid = ? AND placeholder = 1`,
+		id, chatJID).Scan(&ts); err != nil || ts.IsZero() {
+		return fallback
+	}
+	return ts
+}
+
 type rerequest struct {
 	id     string
 	chat   types.JID
