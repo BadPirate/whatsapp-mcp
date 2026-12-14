@@ -170,3 +170,23 @@ func TestRequestFromPhoneNeedsAClient(t *testing.T) {
 		t.Error("asked without a client")
 	}
 }
+
+func TestPhoneCopyKeepsPlaceholderTime(t *testing.T) {
+	s := newTestStore(t)
+	arrived := time.Date(2026, 12, 5, 22, 6, 0, 0, time.UTC)
+	later := time.Date(2026, 12, 6, 8, 0, 0, 0, time.UTC)
+	if err := s.StoreChat("1@lid", "x", arrived); err != nil {
+		t.Fatal(err)
+	}
+	s.StorePlaceholder("P", "1@lid", "1", "[unsupported message: placeholderMessage]", arrived, false)
+	if got := s.placeholderTime("P", "1@lid", later); !got.Equal(arrived) {
+		t.Errorf("placeholder time = %v, want %v", got, arrived)
+	}
+	if got := s.placeholderTime("none", "1@lid", later); !got.Equal(later) {
+		t.Errorf("no placeholder: %v, want %v", got, later)
+	}
+	s.StoreMessage("R", "1@lid", "1", "real", arrived, false, "", "", "", nil, nil, nil, 0, "")
+	if got := s.placeholderTime("R", "1@lid", later); !got.Equal(later) {
+		t.Errorf("a real message's time is not a placeholder's: %v", got)
+	}
+}
