@@ -1654,6 +1654,7 @@ func main() {
 		}()
 		switch v := evt.(type) {
 		case *events.Message:
+			logPeerProtocolMessage(v, logger)
 			// Process regular messages
 			return handleMessage(client, messageStore, v, logger)
 
@@ -1729,7 +1730,7 @@ func main() {
 
 	// whatsmeow's own store, read only, for the ids of messages it decrypted
 	// (backfill by id). Without it, backfill asks by id only for the ids given.
-	sessionDB, err := sql.Open("sqlite3", "file:store/whatsapp.db?mode=ro&_busy_timeout=5000")
+	sessionDB, err := sql.Open("sqlite3", "file:store/whatsapp.db?_query_only=1&_busy_timeout=5000")
 	if err != nil {
 		logger.Warnf("Opening the session store for backfill failed: %v", err)
 		sessionDB = nil
@@ -1837,11 +1838,37 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 	return name
 }
 
+// logPeerProtocolMessage logs what the owner's phone sends this device about
+// history: a history sync notification (which whatsmeow then downloads and
+// hands on as a HistorySync event) and the answer to a peer request (a
+// by-id request's copies come after it as messages). Only kinds, counts and
+// request ids are logged.
+func logPeerProtocolMessage(evt *events.Message, logger waLog.Logger) {
+	p := evt.Message.GetProtocolMessage()
+	if p == nil || !evt.Info.IsFromMe {
+		return
+	}
+	if n := p.GetHistorySyncNotification(); n != nil {
+		logger.Infof("Phone sent a history sync notification: type %s, chunk %d, progress %d%%, request %q, inline %t",
+			n.GetSyncType(), n.GetChunkOrder(), n.GetProgress(), n.GetPeerDataRequestSessionID(),
+			n.InitialHistBootstrapInlinePayload != nil)
+	}
+	if r := p.GetPeerDataOperationRequestResponseMessage(); r != nil {
+		logger.Infof("Phone answered peer request %s (%s) with %d results",
+			r.GetStanzaID(), r.GetPeerDataOperationRequestType(), len(r.GetPeerDataOperationResult()))
+	}
+}
+
 // Handle history sync events: the initial sync after pairing, the phone's
 // later pushes, and the answers to on-demand requests (see backfill.go).
 func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, historySync *events.HistorySync, logger waLog.Logger) {
 	data := historySync.Data
-	fmt.Printf("Received history sync event (%s) with %d conversations\n", data.GetSyncType(), len(data.GetConversations()))
+	sessionID := historySync.Notification.GetPeerDataRequestSessionID()
+	// Every history sync is logged by its kind and size only: never a
+	// conversation's address or a message.
+	logger.Infof("History sync received: type %s, chunk %d, progress %d%%, %d conversations, request %q (a backfill waits on it: %t)",
+		data.GetSyncType(), data.GetChunkOrder(), data.GetProgress(), len(data.GetConversations()), sessionID,
+		sessionID != "" && backfills.waitingFor(sessionID))
 
 	ctx := context.Background()
 	// whatsmeow stores the sync's phone-number/LID pairs in the background, so
@@ -1872,13 +1899,13 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 		stored, oldest := messageStore.storeHistoryConversation(jid, name, ownUser, conversation, logger)
 		syncedCount += stored
 		if onDemand {
-			backfills.answered(chatJID, len(conversation.GetMessages()), stored, oldest)
+			backfills.answered(chatJID, sessionID, len(conversation.GetMessages()), stored, oldest)
 		}
 	}
 
 	if onDemand {
 		// An answer that carried nothing for the chat still names the request.
-		backfills.sessionAnswered(historySync.Notification.GetPeerDataRequestSessionID())
+		backfills.sessionAnswered(sessionID)
 	}
 
 	fmt.Printf("History sync complete. Stored %d messages.\n", syncedCount)
@@ -2233,6 +2260,12 @@ func hasUserVisiblePayload(msg *waProto.Message) bool {
 // trace. When whatsmeow's retry succeeds the real message arrives under the
 // same ID and chat and replaces the placeholder (INSERT OR REPLACE).
 func storeUndecryptable(client *whatsmeow.Client, messageStore *MessageStore, evt *events.UndecryptableMessage, logger waLog.Logger) bool {
+	if evt.Info.Category == "peer" {
+		// The phone talking to this device (a history sync notification, the
+		// answer to a request), not a chat message: whatsmeow asks for it again.
+		logger.Warnf("A message from the phone to this device (%s) could not be decrypted; whatsmeow asks for it again", evt.Info.ID)
+		return true
+	}
 	own, ownLID := ownJIDs(client)
 	chat, alt := chatForMessage(evt.Info, own, ownLID)
 	chatJIDValue := canonicalChatJID(context.Background(), client.Store.LIDs, chat, alt)
