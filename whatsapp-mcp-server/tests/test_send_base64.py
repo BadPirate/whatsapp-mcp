@@ -66,8 +66,8 @@ class SendBase64Tests(unittest.TestCase):
     def test_refusals_send_nothing(self):
         cases = [
             ({"media_base64": "not base64!!", "filename": "a.png"}, "valid base64"),
-            ({"media_base64": b64(), "filename": ""}, "filename"),
-            ({"media_base64": b64(), "filename": "noext"}, "filename"),
+            ({"media_base64": b64(b"plain bytes"), "filename": ""}, "filename"),
+            ({"media_base64": b64(b"plain bytes"), "filename": "noext"}, "filename"),
             ({"media_base64": "  ", "filename": "a.png"}, "empty"),
         ]
         for kwargs, word in cases:
@@ -143,3 +143,42 @@ class SendBase64Tests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SniffTests(unittest.TestCase):
+    """A PCP handle carries no name: the type comes from the content."""
+
+    def test_known_types(self):
+        cases = {
+            b"\xff\xd8\xff\xe0" + b"x" * 8: ".jpg",
+            PNG: ".png",
+            b"%PDF-1.7": ".pdf",
+            b"OggS\x00": ".ogg",
+            b"RIFF\x00\x00\x00\x00WEBPVP8 ": ".webp",
+            b"\x00\x00\x00\x18ftypmp42": ".mp4",
+            b"\x00\x00\x00\x18ftypM4A ": ".m4a",
+            b"\x00\x00\x00\x18ftypheic": ".heic",
+        }
+        for data, ext in cases.items():
+            self.assertEqual(whatsapp._media_filename("", "", data), "file" + ext)
+
+    def test_name_and_type_still_win(self):
+        self.assertEqual(whatsapp._media_filename("a.png", "", b"%PDF-"), "a.png")
+        self.assertEqual(whatsapp._media_filename("", "image/png", b"%PDF-"), "file.png")
+
+    def test_unknown_content_needs_a_name(self):
+        with self.assertRaises(whatsapp.MediaInputError):
+            whatsapp._media_filename("", "", b"just some bytes")
+
+    def test_a_handle_without_a_name_is_sent(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(whatsapp, "SPOOL_DIR", d), \
+                patch.object(whatsapp, "MEDIA_DIR", ""), patch.object(whatsapp, "BRIDGE_TOKEN", "t" * 32), \
+                patch.object(whatsapp.requests, "post", Mock(return_value=Mock(
+                    status_code=200, json=lambda: {"success": True, "message": "ok", "message_id": "3EB0"}))) as post:
+            ok, msg, _ = whatsapp.send_file_full("123", media_base64=b64(b"\xff\xd8\xff\xe0" + b"x" * 64))
+            self.assertTrue(ok, msg)
+            self.assertTrue(post.call_args[1]["json"]["media_path"].endswith("/file.jpg"))
+            self.assertEqual(os.listdir(d), [])
+
+    def test_path_in_the_name_is_dropped(self):
+        self.assertEqual(whatsapp._media_filename("../../etc/x.jpg", "", b""), "x.jpg")
