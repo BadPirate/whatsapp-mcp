@@ -404,9 +404,10 @@ def _fts_ready(cursor) -> bool:
 
 
 HISTORY_CAVEAT = (
-    "Note: this history may be incomplete. Messages the owner sent from their phone or another "
-    "device, or sent while the bridge was offline, can be missing. Do not state that a message "
-    "was never sent or that nothing was said; say it is not in the stored history."
+    "Note: this history may be incomplete. Messages from before the bridge stored them, or sent "
+    "while the bridge was offline, can be missing; request_chat_history asks the owner's phone "
+    "for a chat's missing messages. Do not state that a message was never sent or that nothing "
+    "was said; say it is not in the stored history."
 )
 
 
@@ -1173,6 +1174,36 @@ def set_contact_name(contact: str, name: str) -> Tuple[bool, str]:
         return False, "Contact must be a phone number or a JID"
     ok, body = _bridge_call("contacts/set", {"contact": contact, "name": name}, "saving the name")
     return ok, body.get("message", "Unknown response")
+
+
+def request_chat_history(chat_jid: str, pages: int = 4, before_message_id: str = "") -> Tuple[bool, dict]:
+    """Ask the owner's phone for a chat's history, to fill messages missing from the store.
+
+    The bridge sends the phone an on-demand history request for 50 messages before the chat's
+    newest stored message (or before_message_id), page after page. The phone answers within a
+    minute or so while it is online, and the bridge stores both sides of the chat as they come.
+
+    Returns (success, the bridge's answer, or {"message": why}).
+    """
+    if not chat_jid or "@" not in chat_jid:
+        return False, {"message": "chat_jid must be a chat JID, such as 123@lid or 31612345678@s.whatsapp.net"}
+    _check_non_negative(pages=pages)
+    payload = {"chat_jid": chat_jid, "pages": pages}
+    if before_message_id:
+        payload["before_message_id"] = before_message_id
+    try:
+        response = _post(f"{WHATSAPP_API_BASE_URL}/backfill", payload)
+        try:
+            body = response.json()
+        except ValueError:
+            return False, {"message": f"Error: HTTP {response.status_code} - {response.text}"}
+        if response.status_code != 200 or not body.get("success", False):
+            return False, {"message": body.get("message", f"Error: HTTP {response.status_code}")}
+        return True, body
+    except requests.Timeout:
+        return False, {"message": "Timed out waiting for the WhatsApp bridge while asking the phone for history."}
+    except requests.RequestException as e:
+        return False, {"message": f"Request error: {str(e)}"}
 
 
 def react_to_message(message_id: str, chat_jid: str, emoji: str) -> Tuple[bool, str]:

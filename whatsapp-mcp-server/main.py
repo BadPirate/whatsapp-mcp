@@ -23,6 +23,7 @@ from whatsapp import (
     read_downloaded_media,
     MediaInputError,
     react_to_message as whatsapp_react_to_message,
+    request_chat_history as whatsapp_request_chat_history,
     list_contacts as whatsapp_list_contacts,
     check_numbers_on_whatsapp as whatsapp_check_numbers,
     set_contact_name as whatsapp_set_contact_name,
@@ -127,9 +128,10 @@ def list_messages(
     """Get WhatsApp messages matching specified criteria with optional context.
 
     Returns formatted text, one message per line, with each message's ID, then a note on how
-    complete the stored history is. The history may be incomplete: messages the owner sent from
-    their phone or another device, or while the bridge was offline, can be missing, so never
-    tell the owner "you never sent X" from an absence here; say it is not in the stored history.
+    complete the stored history is. The history may be incomplete: messages from before the
+    bridge stored them, or sent while it was offline, can be missing (request_chat_history asks
+    the phone for them), so never tell the owner "you never sent X" from an absence here; say
+    it is not in the stored history.
 
     Args:
         after: Optional ISO-8601 formatted string to only return messages after this date
@@ -241,6 +243,29 @@ def get_message_context(
     """
     context = whatsapp_get_message_context(message_id, before, after)
     return context
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True))
+def request_chat_history(
+    chat_jid: Annotated[str, Field(description="The chat's JID, as list_chats or list_messages give it (a @lid, @s.whatsapp.net or @g.us address)")],
+    pages: Annotated[int, Field(ge=1, le=20, description="Pages of 50 messages to ask for, newest first")] = 4,
+    before_message_id: Annotated[Optional[str], Field(description="Start before this stored message instead of the chat's newest")] = None,
+) -> Dict[str, Any]:
+    """Fetch a WhatsApp chat's missing messages from the owner's phone (history backfill).
+
+    Use it when a chat's stored history has gaps: messages the owner sent from the phone or
+    through this server before they were stored, or anything from while the bridge was offline.
+    The bridge asks the phone for the 50 messages before the chat's newest stored message (or
+    before_message_id), then page after page further back, and stores both sides as the answers
+    arrive. Nothing is sent to the chat or its members. The phone must be online; the answers
+    take a minute or so, so read the chat again with list_messages after that. Messages newer
+    than the newest stored one are not covered; they come in when the next message arrives.
+
+    Returns success, a status message, the chat JID it is stored under and the message it
+    counts back from.
+    """
+    success, body = whatsapp_request_chat_history(chat_jid, pages, before_message_id or "")
+    return {"success": success, **body}
+
 
 def _sent(success: bool, message: str, message_id: str) -> Dict[str, Any]:
     """The answer of a send tool; message_id is left out when the bridge gave none."""

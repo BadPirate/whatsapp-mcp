@@ -32,7 +32,7 @@ import (
 )
 
 // unsupportedPrefix starts every placeholder for a message of a shape the
-// bridge does not read; the recent ones are asked for again by this prefix.
+// bridge does not read.
 const unsupportedPrefix = "[unsupported message"
 
 // describeMessage names the populated fields of a message, in field order,
@@ -216,7 +216,7 @@ func requestFromPhone(client *whatsmeow.Client, chat, sender types.JID, id strin
 			logger.Warnf("Failed to ask the phone for message %s: %v", id, err)
 			return
 		}
-		logger.Infof("Asked the phone for its copy of unsupported message %s in %s", id, chat)
+		logger.Infof("Asked the phone for its copy of placeholder message %s in %s", id, chat)
 	}()
 	return true
 }
@@ -230,12 +230,15 @@ const (
 
 var rerequestOnce sync.Once
 
-// unsupportedToRerequest lists the recent placeholders for unsupported
-// messages in direct chats, newest first. A group's placeholder is left out:
-// its sender's address is not kept whole.
+// unsupportedToRerequest lists the recent placeholders in direct chats, newest
+// first: messages of a shape not understood, and messages this device could
+// not decrypt or was told were unavailable (often the owner's own, sent from
+// the phone), which whatsmeow's retry did not bring before the bridge stopped.
+// The phone's copy replaces each. A group's placeholder is left out: its
+// sender's address is not kept whole.
 func (store *MessageStore) unsupportedToRerequest(now time.Time) ([]rerequest, error) {
 	rows, err := store.db.Query(`SELECT id, chat_jid, sender, is_from_me, timestamp FROM messages
-		WHERE placeholder = 1 AND content LIKE ? ORDER BY timestamp DESC LIMIT 200`, unsupportedPrefix+"%")
+		WHERE placeholder = 1 ORDER BY timestamp DESC LIMIT 200`)
 	if err != nil {
 		return nil, err
 	}
