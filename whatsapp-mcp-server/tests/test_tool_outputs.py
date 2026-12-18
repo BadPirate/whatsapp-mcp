@@ -39,6 +39,8 @@ CALLS = {
     "check_whatsapp_numbers": {"phone_numbers": ["+31612345678"]},
     "set_contact_name": {"contact": "+31612345678", "name": "Sien (buren)"},
     "request_chat_history": {"chat_jid": DM, "pages": 2},
+    "edit_message": {"chat_jid": DM, "message_id": "M3", "new_text": "Hoi!"},
+    "revoke_message": {"chat_jid": DM, "message_id": "M3"},
 }
 
 # Lookups that find nothing return None; that must not be an error either.
