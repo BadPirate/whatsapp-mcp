@@ -55,3 +55,18 @@ def test_needs_a_jid(post):
     ok, body = whatsapp.request_chat_history("31600000001")
     assert not ok and "JID" in body["message"]
     post.assert_not_called()
+
+
+@patch("whatsapp.requests.post")
+def test_message_ids_are_sent(post):
+    post.return_value = answer(200, {"success": True, "message": "ok", "asked_by_id": 1})
+    ok, body = whatsapp.request_chat_history("100000000000001@lid", message_ids=[" M1 ", ""])
+    assert ok and body["asked_by_id"] == 1
+    assert post.call_args[1]["json"] == {"chat_jid": "100000000000001@lid", "pages": 4, "message_ids": ["M1"]}
+
+
+@patch("whatsapp.requests.post")
+def test_too_many_message_ids(post):
+    ok, body = whatsapp.request_chat_history("100000000000001@lid", message_ids=[f"M{i}" for i in range(51)])
+    assert not ok and "50" in body["message"]
+    post.assert_not_called()

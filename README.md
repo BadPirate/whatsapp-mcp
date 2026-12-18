@@ -266,13 +266,20 @@ Claude can access the following tools to interact with WhatsApp:
 
 Every message is stored in `store/messages.db` as it goes by: what you receive, what you send from your phone or another linked device, and what you send through this server (`send_message`, `send_file`, `send_audio_message`, `react_to_message`; WhatsApp does not echo those back to the bridge, so the bridge stores them itself). A message is acknowledged to WhatsApp only once it is stored, so one the database could not take is delivered again on the next connection. A message the bridge could not decrypt is asked for from your phone.
 
-Messages from before that, from the first sync after pairing, or from while the bridge was offline for long can still be missing. `request_chat_history` (the bridge's `POST /api/backfill`: `chat_jid`, `pages` of 50 messages, 1 to 20, default 4, and an optional `before_message_id`) asks your phone for the messages before the chat's newest stored one, page after page further back, and stores both sides as the answers arrive, filling the gaps without duplicating what is there. Your phone must be online; the answers take a minute or so. It counts back from a stored message, so messages newer than the newest stored one come in with the next message of the chat instead.
+Messages from before that, from the first sync after pairing, or from while the bridge was offline for long can still be missing. `request_chat_history` (the bridge's `POST /api/backfill`) asks your phone for them two ways at once, and stores both sides as the answers arrive, filling the gaps without duplicating what is there. Your phone must be online; the answers take a minute or so.
+
+- **By page** (`pages` of 50 messages, 1 to 20, default 4, and an optional `before_message_id`): the messages before the chat's newest stored one, page after page further back. WhatsApp's history request only counts back from a message the phone knows, so a page never reaches a message newer than the newest stored one. For a `@lid` chat the request names the phone-number chat, as the phone files its history.
+- **By id**, newer messages included: every message of the chat the bridge knows the id of but has not stored. That is each message WhatsApp's session store (`store/whatsapp.db`) kept a message secret for when it arrived (what you send from your phone, and what others send, even when the bridge failed to store it), each message a stored reply quotes, and the ids you pass in `message_ids` (at most 50, such as a `message_id` that `send_message` answered). The phone sends its copy of each back, as it does for a message the bridge could not decrypt.
+
+A message sent through this server before the bridge stored its sends left no trace the bridge can find: it comes back by its id, or by a page once any later message of the chat is stored.
 
 ```bash
 curl -s -X POST http://127.0.0.1:8080/api/backfill \
   -H "X-Bridge-Token: $WHATSAPP_BRIDGE_TOKEN" -H "Content-Type: application/json" \
-  -d '{"chat_jid": "123456789012345@lid", "pages": 4}'
+  -d '{"chat_jid": "123456789012345@lid", "pages": 4, "message_ids": ["3EB0..."]}'
 ```
+
+The answer says which message the pages count back from (`anchor_message_id`) and how many messages it asked for by id (`asked_by_id`).
 
 ### Contact names
 

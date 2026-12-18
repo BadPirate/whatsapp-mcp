@@ -1448,7 +1448,7 @@ func extractDirectPathFromURL(rawURL string) string {
 }
 
 // Start a REST API server to expose the WhatsApp client functionality
-func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port int) {
+func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, sessionDB *sql.DB, port int) {
 	mux := http.NewServeMux()
 
 	// Handler for sending messages
@@ -1505,7 +1505,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 	// Handler for downloading media
 	registerReactHandler(mux, client, messageStore)
 	registerContactHandlers(mux, client, messageStore)
-	registerBackfillHandler(mux, client, messageStore)
+	registerBackfillHandler(mux, client, messageStore, sessionDB)
 
 	mux.HandleFunc("/api/download", func(w http.ResponseWriter, r *http.Request) {
 		// Only allow POST requests
@@ -1727,8 +1727,18 @@ func main() {
 
 	fmt.Println("\n✓ Connected to WhatsApp! Type 'help' for commands.")
 
+	// whatsmeow's own store, read only, for the ids of messages it decrypted
+	// (backfill by id). Without it, backfill asks by id only for the ids given.
+	sessionDB, err := sql.Open("sqlite3", "file:store/whatsapp.db?mode=ro&_busy_timeout=5000")
+	if err != nil {
+		logger.Warnf("Opening the session store for backfill failed: %v", err)
+		sessionDB = nil
+	} else {
+		defer sessionDB.Close()
+	}
+
 	// Start REST API server
-	startRESTServer(client, messageStore, 8080)
+	startRESTServer(client, messageStore, sessionDB, 8080)
 
 	// Create a channel to keep the main goroutine alive
 	exitChan := make(chan os.Signal, 1)
@@ -1864,6 +1874,11 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 		if onDemand {
 			backfills.answered(chatJID, len(conversation.GetMessages()), stored, oldest)
 		}
+	}
+
+	if onDemand {
+		// An answer that carried nothing for the chat still names the request.
+		backfills.sessionAnswered(historySync.Notification.GetPeerDataRequestSessionID())
 	}
 
 	fmt.Printf("History sync complete. Stored %d messages.\n", syncedCount)
