@@ -69,8 +69,45 @@ class MediaInputError(ValueError):
     """The media arguments are unusable; the message is shown to the caller."""
 
 
-def _media_filename(filename: str, mime_type: str) -> str:
-    """A plain, safe file name; the extension decides how the bridge sends it."""
+# First bytes of common file types, for media_base64 sent without a name or type
+# (a PCP handle carries neither): the extension decides how the bridge sends it.
+_MAGIC = (
+    (b"\xff\xd8\xff", ".jpg"),
+    (b"\x89PNG\r\n\x1a\n", ".png"),
+    (b"GIF87a", ".gif"),
+    (b"GIF89a", ".gif"),
+    (b"%PDF-", ".pdf"),
+    (b"OggS", ".ogg"),
+    (b"ID3", ".mp3"),
+    (b"\x1aE\xdf\xa3", ".webm"),
+    (b"PK\x03\x04", ".zip"),
+)
+
+
+def _sniff_extension(data: bytes) -> str:
+    """The extension the content's first bytes say, or "" when they say nothing known."""
+    for magic, ext in _MAGIC:
+        if data.startswith(magic):
+            return ext
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ".webp"
+    if data[:4] == b"RIFF" and data[8:12] == b"WAVE":
+        return ".wav"
+    if data[4:8] == b"ftyp":
+        brand = data[8:12]
+        if brand in (b"M4A ", b"M4B "):
+            return ".m4a"
+        if brand in (b"heic", b"heix", b"mif1"):
+            return ".heic"
+        if brand.startswith(b"qt"):
+            return ".mov"
+        return ".mp4"
+    return ""
+
+
+def _media_filename(filename: str, mime_type: str, data: bytes = b"") -> str:
+    """A plain, safe file name; the extension decides how the bridge sends it. Without a
+    name or a known mime_type, the content's first bytes give the extension."""
     name = os.path.basename((filename or "").replace("\\", "/")).strip()
     name = "".join(c for c in name if c.isprintable() and c not in '<>:"|?*\x00')
     if name in ("", ".", ".."):
@@ -80,8 +117,15 @@ def _media_filename(filename: str, mime_type: str) -> str:
         guessed = mimetypes.guess_extension(mime_type.split(";")[0].strip().lower()) or ""
         name = (name or "file") + guessed
         ext = guessed
+    if not ext and data:
+        sniffed = _sniff_extension(data)
+        name = (name or "file") + sniffed
+        ext = sniffed
     if not name or not ext:
-        raise MediaInputError("filename with an extension (or a known mime_type) is required with media_base64")
+        raise MediaInputError(
+            "filename with an extension (or a known mime_type) is required with media_base64 "
+            "when the file's type cannot be told from its content"
+        )
     return name[-120:]
 
 
@@ -95,7 +139,6 @@ def _media_source(media_path: str, media_base64: str, filename: str, mime_type: 
     if media_path:
         yield media_path
         return
-    name = _media_filename(filename, mime_type)
     text = media_base64.strip()
     if text.startswith("data:"):
         text = text.partition(",")[2]
@@ -104,11 +147,15 @@ def _media_source(media_path: str, media_base64: str, filename: str, mime_type: 
     try:
         data = base64.b64decode("".join(text.split()), validate=True)
     except (binascii.Error, ValueError):
-        raise MediaInputError("media_base64 is not valid base64")
+        raise MediaInputError(
+            "media_base64 is not valid base64 (a PCP handle to a text file gives its text: "
+            'pass it as {"$result": "<id>", "as": "base64"})'
+        )
     if not data:
         raise MediaInputError("media_base64 is empty")
     if len(data) > MAX_MEDIA_BYTES:
         raise MediaInputError(f"media_base64 is larger than the {MAX_MEDIA_BYTES // (1024 * 1024)} MiB limit")
+    name = _media_filename(filename, mime_type, data)
     folder = tempfile.mkdtemp(prefix=".pcp-", dir=_spool_root())  # mode 0700, random name
     try:
         path = os.path.join(folder, name)
@@ -1213,6 +1260,37 @@ def request_chat_history(
         return False, {"message": "Timed out waiting for the WhatsApp bridge while asking the phone for history."}
     except requests.RequestException as e:
         return False, {"message": f"Request error: {str(e)}"}
+
+
+def _message_action(path: str, payload: dict, what: str) -> Tuple[bool, str]:
+    """POST an edit or a revoke to the bridge; (success, the bridge's message)."""
+    if not payload.get("message_id"):
+        return False, "message_id must be provided"
+    if not payload.get("chat_jid") or "@" not in payload["chat_jid"]:
+        return False, "chat_jid must be the chat's JID, as list_messages gives it"
+    try:
+        response = _post(f"{WHATSAPP_API_BASE_URL}/{path}", payload)
+        try:
+            body = response.json()
+        except ValueError:
+            return False, f"Error: HTTP {response.status_code} - {response.text}"
+        return bool(body.get("success", False)) and response.status_code == 200, body.get("message", f"HTTP {response.status_code}")
+    except requests.Timeout:
+        return False, f"Timed out waiting for the WhatsApp bridge. The {what} may still have gone out, so check the chat before retrying."
+    except requests.RequestException as e:
+        return False, f"Request error: {str(e)}"
+
+
+def edit_message(chat_jid: str, message_id: str, new_text: str) -> Tuple[bool, str]:
+    """Edit one of your own text messages (WhatsApp allows it for a short while after sending)."""
+    if not (new_text or "").strip():
+        return False, "new_text must not be empty; to remove a message use revoke_message"
+    return _message_action("edit", {"chat_jid": chat_jid, "message_id": message_id, "message": new_text}, "edit")
+
+
+def revoke_message(chat_jid: str, message_id: str) -> Tuple[bool, str]:
+    """Delete a message for everyone: your own, or someone else's in a group you are an admin of."""
+    return _message_action("revoke", {"chat_jid": chat_jid, "message_id": message_id}, "deletion")
 
 
 def react_to_message(message_id: str, chat_jid: str, emoji: str) -> Tuple[bool, str]:

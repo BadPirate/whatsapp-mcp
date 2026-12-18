@@ -23,6 +23,8 @@ from whatsapp import (
     read_downloaded_media,
     MediaInputError,
     react_to_message as whatsapp_react_to_message,
+    edit_message as whatsapp_edit_message,
+    revoke_message as whatsapp_revoke_message,
     request_chat_history as whatsapp_request_chat_history,
     list_contacts as whatsapp_list_contacts,
     check_numbers_on_whatsapp as whatsapp_check_numbers,
@@ -336,16 +338,17 @@ def send_file(
 ) -> Dict[str, Any]:
     """Send a file such as a picture, raw audio, video or document via WhatsApp to the specified recipient. For group messages use the JID. Optionally include a caption that appears attached to the media in WhatsApp.
 
-    Give the file either as media_path (a path on the bridge's machine) or as media_base64
-    with filename; exactly one of the two.
+    Give the file either as media_path (a path on the bridge's machine) or as media_base64;
+    exactly one of the two. media_base64 needs no shared folder: it is written to a private
+    temporary folder for the send and removed after.
 
     Args:
         recipient: The recipient - either a phone number with country code but no + or other symbols,
                  or a JID (e.g., "123456789@s.whatsapp.net" or a group JID like "123456789@g.us")
         media_path: The absolute path to the media file to send (image, video, document), inside the bridge's media folder. Not together with media_base64.
         caption: Optional text caption that appears attached to the media (default empty). Captions on documents may not be shown on all WhatsApp clients.
-        media_base64: The file's content as standard base64 (at most 64 MiB decoded by default). Needs filename. Not together with media_path.
-        filename: With media_base64: the file's name with its extension (for example "photo.jpg"); the extension decides how it is sent and the name shows on documents.
+        media_base64: The file's content as standard base64 (at most 64 MiB decoded by default), such as a file handle a gateway puts in (for a text file, ask the gateway for base64, not its text). Not together with media_path.
+        filename: With media_base64: the file's name with its extension (for example "photo.jpg"); the extension decides how it is sent and the name shows on documents. Optional for a picture, video, audio or PDF, whose type is read from the content.
         mime_type: With media_base64: optional, the file's type (for example "image/jpeg"), used only to find an extension when filename has none.
 
     Returns:
@@ -366,14 +369,14 @@ def send_audio_message(
 ) -> Dict[str, Any]:
     """Send any audio file as a WhatsApp audio message to the specified recipient. For group messages use the JID. If it errors due to ffmpeg not being installed, use send_file instead.
 
-    Give the audio either as media_path or as media_base64 with filename; exactly one of the two.
+    Give the audio either as media_path or as media_base64; exactly one of the two.
 
     Args:
         recipient: The recipient - either a phone number with country code but no + or other symbols,
                  or a JID (e.g., "123456789@s.whatsapp.net" or a group JID like "123456789@g.us")
         media_path: The absolute path to the audio file to send (will be converted to Opus .ogg if it's not a .ogg file). Not together with media_base64.
-        media_base64: The audio's content as standard base64 (at most 64 MiB decoded by default). Needs filename. Not together with media_path.
-        filename: With media_base64: the file's name with its extension (for example "voice.m4a").
+        media_base64: The audio's content as standard base64 (at most 64 MiB decoded by default), such as a file handle a gateway puts in. Not together with media_path.
+        filename: With media_base64: the file's name with its extension (for example "voice.m4a"). Optional when the type can be read from the content (ogg, mp3, m4a, wav).
         mime_type: With media_base64: optional, the file's type, used only to find an extension when filename has none.
 
     Returns:
@@ -453,6 +456,41 @@ def react_to_message(message_id: str, chat_jid: str, emoji: str) -> Dict[str, An
         "success": success,
         "message": status_message
     }
+
+
+@send_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True))
+def edit_message(
+    chat_jid: Annotated[str, Field(description="The chat's JID, as list_messages gives it")],
+    message_id: Annotated[str, Field(description="The id of your own message to edit (send_message answers it as message_id)")],
+    new_text: Annotated[str, Field(min_length=1, max_length=65536, description="The message's new text")],
+) -> Dict[str, Any]:
+    """Edit (correct) one of your own sent WhatsApp text messages, for everyone in the chat.
+
+    WhatsApp allows an edit only within 20 minutes of sending, only of your own messages, and
+    only of text messages (not media). The message must be in the stored history.
+    Recipients see the new text marked as edited; the stored history gets the new text too.
+
+    Returns success and a status message.
+    """
+    success, status_message = whatsapp_edit_message(chat_jid, message_id, new_text)
+    return {"success": success, "message": status_message}
+
+
+@send_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=True))
+def revoke_message(
+    chat_jid: Annotated[str, Field(description="The chat's JID, as list_messages gives it")],
+    message_id: Annotated[str, Field(description="The id of the message to delete")],
+) -> Dict[str, Any]:
+    """Delete (revoke) a WhatsApp message for everyone in the chat. Cannot be undone.
+
+    Your own messages, or, in a group where you are an admin, someone else's. WhatsApp only
+    deletes for everyone within about two days of sending. The message must be in the stored
+    history; there it becomes "[message deleted]".
+
+    Returns success and a status message.
+    """
+    success, status_message = whatsapp_revoke_message(chat_jid, message_id)
+    return {"success": success, "message": status_message}
 
 
 if __name__ == "__main__":

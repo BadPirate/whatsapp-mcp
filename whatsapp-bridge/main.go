@@ -1504,6 +1504,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, sessi
 
 	// Handler for downloading media
 	registerReactHandler(mux, client, messageStore)
+	registerEditHandlers(mux, client, messageStore)
 	registerContactHandlers(mux, client, messageStore)
 	registerBackfillHandler(mux, client, messageStore, sessionDB)
 

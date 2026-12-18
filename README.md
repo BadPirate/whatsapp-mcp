@@ -190,8 +190,8 @@ Without this setup, you'll likely run into errors like:
 The bridge's REST API is locked down. It refuses to start unless the bridge and the MCP server share a secret, and it only sends files from one folder.
 
 - `WHATSAPP_BRIDGE_TOKEN`: a random secret of at least 32 characters. Set the same value for the bridge and for the MCP server. Every request must carry it in an `X-Bridge-Token` header. Generate one with `head -c 32 /dev/urandom | base64`.
-- `WHATSAPP_MEDIA_DIR`: the only directory `send_file` and `send_audio_message` may read from. Sending files is refused when it is unset.
-- `send_file` and `send_audio_message` also take the file as `media_base64` with a `filename` (and an optional `mime_type`) instead of `media_path`, exactly one of the two. The bytes are written to a private temp folder (`WHATSAPP_SPOOL_DIR`, default `<tmp>/whatsapp-mcp-spool`, which the bridge allows beside `WHATSAPP_MEDIA_DIR`; the container's entrypoint sets it for both), sent, and removed. This needs no `WHATSAPP_MEDIA_DIR`. `WHATSAPP_MAX_MEDIA_BYTES` (default 64 MiB, decoded) bounds the size. Over streamable HTTP (`http_main.py`), the request body limit follows it (the base64 of that size plus 1 MiB, where the MCP SDK's own default of 4 MiB answers a phone photo with HTTP 413); `MCP_MAX_REQUEST_BYTES` overrides it. The send tools answer with `message_id` when the bridge reports one.
+- `WHATSAPP_MEDIA_DIR`: the only directory `send_file` and `send_audio_message` may read a `media_path` from. A `media_path` is refused when it is unset; `media_base64` works without it.
+- `send_file` and `send_audio_message` also take the file as `media_base64` (with an optional `filename` and `mime_type`) instead of `media_path`, exactly one of the two. Without a name or type, the type of a picture, video, audio file or PDF is read from its first bytes, so a gateway's file handle (such as PCP's `{"$result": id}`, which arrives as base64) can be passed as it is. The bytes are written to a private temp folder (`WHATSAPP_SPOOL_DIR`, default `<tmp>/whatsapp-mcp-spool`, which the bridge allows beside `WHATSAPP_MEDIA_DIR`; the container's entrypoint sets it for both), sent, and removed. This needs no `WHATSAPP_MEDIA_DIR`. `WHATSAPP_MAX_MEDIA_BYTES` (default 64 MiB, decoded) bounds the size. Over streamable HTTP (`http_main.py`), the request body limit follows it (the base64 of that size plus 1 MiB, where the MCP SDK's own default of 4 MiB answers a phone photo with HTTP 413); `MCP_MAX_REQUEST_BYTES` overrides it. The send tools answer with `message_id` when the bridge reports one.
 - The API listens on `127.0.0.1` only, and only accepts `Content-Type: application/json`.
 - Downloaded media filenames and chat IDs are sanitised, so a sender cannot write outside `store/`.
 - Message text is stripped of control characters before it is printed to the terminal.
@@ -260,6 +260,8 @@ Claude can access the following tools to interact with WhatsApp:
 - **send_file**: Send a file (image, video, raw audio, document) to a specified recipient
 - **send_audio_message**: Send an audio file as a WhatsApp voice message (requires the file to be an .ogg opus file or ffmpeg must be installed)
 - **download_media**: Download media from a WhatsApp message and get the file itself (and its local path)
+- **edit_message**: Edit one of your own text messages, within WhatsApp's 20 minutes (bridge `POST /api/edit`); the stored history gets the new text. Annotated as a change that destroys nothing
+- **revoke_message**: Delete a message for everyone: your own, or someone else's in a group you are an admin of (bridge `POST /api/revoke`); the stored history shows `[message deleted]`. Annotated as destructive
 - **request_chat_history**: Ask your phone for a chat's missing messages (see [Missing messages](#missing-messages)); sends nothing to the chat, so read-only mode keeps it
 
 ### Missing messages
