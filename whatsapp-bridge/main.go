@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"math/rand"
@@ -16,19 +17,21 @@ import (
 	"os/signal"
 	"path/filepath"
 	"reflect"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 	"unicode"
 
-	_ "github.com/mattn/go-sqlite3"
+	"github.com/mattn/go-sqlite3"
 	"github.com/mdp/qrterminal"
 
 	"bytes"
 
 	"go.mau.fi/whatsmeow"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
+	"go.mau.fi/whatsmeow/proto/waHistorySync"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -306,17 +309,16 @@ func (store *MessageStore) Close() error {
 	return store.db.Close()
 }
 
-// Store a chat in the database
+// Store a chat in the database. An empty name keeps the name the chat has.
 func (store *MessageStore) StoreChat(jid, name string, lastMessageTime time.Time) error {
-	_, err := store.db.Exec(
+	return store.exec(
 		`INSERT INTO chats (jid, name, last_message_time) VALUES (?, ?, ?)
-		 ON CONFLICT(jid) DO UPDATE SET name = excluded.name,
+		 ON CONFLICT(jid) DO UPDATE SET name = COALESCE(NULLIF(excluded.name, ''), chats.name),
 		   last_message_time = CASE WHEN chats.last_message_time IS NULL
 		     OR datetime(excluded.last_message_time) > datetime(chats.last_message_time)
 		     THEN excluded.last_message_time ELSE chats.last_message_time END`,
 		jid, name, lastMessageTime,
 	)
-	return err
 }
 
 // Store a message in the database
@@ -340,13 +342,46 @@ func (store *MessageStore) storeMessage(id, chatJID, sender, content string, tim
 		return nil
 	}
 
-	_, err := store.db.Exec(
-		`INSERT OR REPLACE INTO messages 
+	// An upsert rather than INSERT OR REPLACE: a placeholder never overwrites
+	// a message stored for real (whichever path stored it first), and the FTS
+	// index follows the update trigger instead of keeping the replaced text.
+	return store.exec(
+		`INSERT INTO messages
 		(id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length, quoted_message_id, placeholder)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id, chat_jid) DO UPDATE SET
+		  sender = excluded.sender, content = excluded.content, timestamp = excluded.timestamp,
+		  is_from_me = excluded.is_from_me, media_type = excluded.media_type, filename = excluded.filename,
+		  url = excluded.url, media_key = excluded.media_key, file_sha256 = excluded.file_sha256,
+		  file_enc_sha256 = excluded.file_enc_sha256, file_length = excluded.file_length,
+		  quoted_message_id = excluded.quoted_message_id, placeholder = excluded.placeholder
+		WHERE excluded.placeholder = 0 OR messages.placeholder = 1`,
 		id, chatJID, sender, content, timestamp, isFromMe, mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength, nullIfEmpty(quotedMessageID), placeholder,
 	)
-	return err
+}
+
+// Writes that find the database busy (another writer past the busy timeout)
+// are tried again a few times before the error is returned, so a message is
+// not lost to a moment of contention.
+var storeRetryDelays = []time.Duration{100 * time.Millisecond, 500 * time.Millisecond, 2 * time.Second}
+
+func (store *MessageStore) exec(query string, args ...any) error {
+	var err error
+	for attempt := 0; ; attempt++ {
+		if _, err = store.db.Exec(query, args...); err == nil || !isBusy(err) || attempt >= len(storeRetryDelays) {
+			return err
+		}
+		time.Sleep(storeRetryDelays[attempt])
+	}
+}
+
+// isBusy reports whether err is SQLite's "database is locked" or "busy".
+func isBusy(err error) bool {
+	var se sqlite3.Error
+	if errors.As(err, &se) {
+		return se.Code == sqlite3.ErrBusy || se.Code == sqlite3.ErrLocked
+	}
+	return false
 }
 
 // Get messages from a chat
@@ -764,7 +799,7 @@ func attachContextInfo(msg *waProto.Message, text string, ctxInfo *waProto.Conte
 }
 
 // Function to send a WhatsApp message
-func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string, replyToMessageID string, replyToSenderJID string, mentions []string) (bool, string, string) {
+func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, recipient string, message string, mediaPath string, replyToMessageID string, replyToSenderJID string, mentions []string) (bool, string, string) {
 	if !client.IsConnected() {
 		return false, "Not connected to WhatsApp", ""
 	}
@@ -942,7 +977,10 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 		return false, fmt.Sprintf("Error sending message: %v", err), ""
 	}
 
-	return true, fmt.Sprintf("Message sent to %s", recipient), sent.ID
+	// WhatsApp does not echo it back to this device: store it now (#97).
+	note := storeSentMessage(client, messageStore, recipientJID, msg, sent)
+
+	return true, fmt.Sprintf("Message sent to %s%s", recipient, note), sent.ID
 }
 
 // Extract media info from a message
@@ -1031,8 +1069,13 @@ func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, 
 	return "", "", "", nil, nil, nil, 0
 }
 
-// Handle regular incoming messages with media support
-func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *events.Message, logger waLog.Logger) {
+// Handle regular incoming messages with media support.
+//
+// It reports false only when the message should have been stored and could
+// not be: whatsmeow then leaves the message unacknowledged, so the server
+// delivers it again (see the event handler in main), instead of the message
+// being acknowledged and lost with nothing but a log line.
+func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *events.Message, logger waLog.Logger) bool {
 	// Save message to database
 	// A direct chat is stored under one JID whichever address this message used
 	// (see canonicalChatJID), so the owner's own messages and the other side's
@@ -1053,10 +1096,12 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	}
 	name := GetChatName(client, messageStore, chatJIDValue, chatJID, nil, nameHint, logger)
 
-	// Update chat in database with the message timestamp (keeps last message time updated)
+	// Update chat in database with the message timestamp (keeps last message time updated).
+	// The message row points at the chat row, so without it the message cannot be stored.
 	err := messageStore.StoreChat(chatJID, name, msg.Info.Timestamp)
 	if err != nil {
-		logger.Warnf("Failed to store chat: %v", err)
+		logger.Errorf("Failed to store chat %s for message %s: %v", chatJID, msg.Info.ID, err)
+		return false
 	}
 
 	// Extract text content
@@ -1112,7 +1157,7 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 		var store bool
 		content, placeholder, store = unreadableContent(msg.Message)
 		if !store {
-			return
+			return true
 		}
 		if placeholder && msg.UnavailableRequestID == "" {
 			requestFromPhone(client, msg.Info.Chat, msg.Info.Sender, msg.Info.ID, logger)
@@ -1149,7 +1194,8 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	noteAddressPair(client, messageStore, chat, alt, logger)
 
 	if err != nil {
-		logger.Warnf("Failed to store message: %v", err)
+		logger.Errorf("Failed to store message %s in %s: %v", msg.Info.ID, chatJID, err)
+		return false
 	} else {
 		// Log message reception
 		timestamp := msg.Info.Timestamp.Format("2006-01-02 15:04:05")
@@ -1173,6 +1219,7 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 			}
 		}
 	}
+	return true
 }
 
 // DownloadMediaRequest represents the request body for the download media API
@@ -1437,7 +1484,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		}
 
 		// Send the message (with optional reply-to context per #121)
-		success, message, messageID := sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath, req.ReplyToMessageID, req.ReplyToSenderJID, req.Mentions)
+		success, message, messageID := sendWhatsAppMessage(client, messageStore, req.Recipient, req.Message, req.MediaPath, req.ReplyToMessageID, req.ReplyToSenderJID, req.Mentions)
 		fmt.Println("Message sent", success, message)
 		// Set response headers
 		w.Header().Set("Content-Type", "application/json")
@@ -1458,6 +1505,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 	// Handler for downloading media
 	registerReactHandler(mux, client, messageStore)
 	registerContactHandlers(mux, client, messageStore)
+	registerBackfillHandler(mux, client, messageStore)
 
 	mux.HandleFunc("/api/download", func(w http.ResponseWriter, r *http.Request) {
 		// Only allow POST requests
@@ -1577,19 +1625,44 @@ func main() {
 	}
 	defer messageStore.Close()
 
+	// A message is acknowledged to WhatsApp only once it is in messages.db.
+	// The handler reports whether it stored what it had to; when it did not
+	// (the database refused the write), whatsmeow sends no receipt and the
+	// server delivers the message again on the next connection. The decrypted
+	// event buffer keeps the plaintext of a message until it was handled, so
+	// the redelivered copy can still be read: the Signal session has moved on
+	// and could not decrypt it a second time.
+	client.EnableDecryptedEventBuffer = true
+	// A message this device could not decrypt (often the owner's own, sent
+	// from the phone) is asked for from the phone when the sender's retry does
+	// not bring it within a few seconds; the copy replaces the placeholder.
+	client.AutomaticMessageRerequestFromPhone = true
+
+	// On-demand history requests (backfill.go) go to the phone through this client.
+	backfills.send = historyRequestSender(client)
+	backfills.logf = logger.Infof
+
 	// Setup event handling for messages and history sync
-	client.AddEventHandler(func(evt interface{}) {
+	client.AddEventHandlerWithSuccessStatus(func(evt interface{}) (ok bool) {
+		// whatsmeow recovers a panicking handler as a success and acknowledges
+		// the message; a panic here is a failure instead, so it comes back.
+		defer func() {
+			if r := recover(); r != nil {
+				logger.Errorf("Event handler panicked on %T: %v\n%s", evt, r, debug.Stack())
+				ok = false
+			}
+		}()
 		switch v := evt.(type) {
 		case *events.Message:
 			// Process regular messages
-			handleMessage(client, messageStore, v, logger)
+			return handleMessage(client, messageStore, v, logger)
 
 		case *events.HistorySync:
 			// Process history sync events
 			handleHistorySync(client, messageStore, v, logger)
 
 		case *events.UndecryptableMessage:
-			storeUndecryptable(client, messageStore, v, logger)
+			return storeUndecryptable(client, messageStore, v, logger)
 
 		case *events.Connected:
 			logger.Infof("Connected to WhatsApp")
@@ -1599,6 +1672,7 @@ func main() {
 		case *events.LoggedOut:
 			logger.Warnf("Device logged out, please scan QR code to log in again")
 		}
+		return true
 	})
 
 	// Create channel to track connection success
@@ -1753,160 +1827,42 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 	return name
 }
 
-// Handle history sync events
+// Handle history sync events: the initial sync after pairing, the phone's
+// later pushes, and the answers to on-demand requests (see backfill.go).
 func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, historySync *events.HistorySync, logger waLog.Logger) {
-	fmt.Printf("Received history sync event with %d conversations\n", len(historySync.Data.Conversations))
+	data := historySync.Data
+	fmt.Printf("Received history sync event (%s) with %d conversations\n", data.GetSyncType(), len(data.GetConversations()))
+
+	ctx := context.Background()
+	// whatsmeow stores the sync's phone-number/LID pairs in the background, so
+	// they may not be in its LID store yet: read them from the sync itself.
+	pnToLID := historyPNToLID(data.GetPhoneNumberToLidMappings())
+	ownUser := ""
+	if client.Store.ID != nil {
+		ownUser = client.Store.ID.User
+	}
+	onDemand := data.GetSyncType() == waHistorySync.HistorySync_ON_DEMAND
 
 	syncedCount := 0
-	for _, conversation := range historySync.Data.Conversations {
-		// Parse JID from the conversation
-		if conversation.ID == nil {
-			continue
-		}
-
-		chatJID := *conversation.ID
-
-		// Try to parse the JID
-		jid, err := types.ParseJID(chatJID)
-		if err != nil {
-			logger.Warnf("Failed to parse JID %s: %v", chatJID, err)
+	for _, conversation := range data.GetConversations() {
+		if conversation.GetID() == "" {
 			continue
 		}
 		// Same chat as the live events use, whichever address the sync named.
-		jid = canonicalChatJID(context.Background(), client.Store.LIDs, jid, types.EmptyJID)
-		chatJID = jid.String()
+		jid, err := historyChatJID(ctx, client.Store.LIDs, conversation, pnToLID)
+		if err != nil {
+			logger.Warnf("Failed to parse JID %s: %v", conversation.GetID(), err)
+			continue
+		}
+		chatJID := jid.String()
 
 		// Get appropriate chat name by passing the history sync conversation directly
 		name := GetChatName(client, messageStore, jid, chatJID, conversation, "", logger)
 
-		// Process messages
-		messages := conversation.Messages
-		if len(messages) > 0 {
-			// Update chat with the latest message timestamp. The first message
-			// is not always usable (or the newest), and skipping the whole
-			// conversation for it lost every message in it.
-			var latest uint64
-			for _, m := range messages {
-				if m != nil && m.Message != nil && m.Message.GetMessageTimestamp() > latest {
-					latest = m.Message.GetMessageTimestamp()
-				}
-			}
-			if latest == 0 {
-				continue
-			}
-			messageStore.StoreChat(chatJID, name, time.Unix(int64(latest), 0))
-
-			// Store messages
-			for _, msg := range messages {
-				if msg == nil || msg.Message == nil {
-					continue
-				}
-
-				// Extract text content
-				// Same path as live messages. Duplicating the extraction here
-				// meant captions were dropped only for history-synced messages,
-				// which is the harder half of the bug to notice.
-				content := extractTextContent(msg.Message.Message)
-
-				// Extract media info
-				var mediaType, filename, url string
-				var mediaKey, fileSHA256, fileEncSHA256 []byte
-				var fileLength uint64
-
-				if msg.Message.Message != nil {
-					mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength = extractMediaInfo(msg.Message.Message)
-				}
-
-				// Log the message content for debugging
-				if logContent {
-					logger.Infof("Message content: %v, Media Type: %v", cleanForLog(content), mediaType)
-				}
-
-				// Skip messages with no content and no media, unless a person
-				// wrote them in a shape not understood yet: those are kept as
-				// a flagged placeholder, as live messages are, so a from-me
-				// message is never missing without a trace.
-				placeholder := false
-				if content == "" && mediaType == "" {
-					var store bool
-					content, placeholder, store = unreadableContent(msg.Message.Message)
-					if !store {
-						continue
-					}
-				}
-
-				// Determine sender
-				var sender string
-				isFromMe := false
-				if msg.Message.Key != nil {
-					if msg.Message.Key.FromMe != nil {
-						isFromMe = *msg.Message.Key.FromMe
-					}
-					if !isFromMe && msg.Message.Key.Participant != nil && *msg.Message.Key.Participant != "" {
-						sender = *msg.Message.Key.Participant
-					} else if isFromMe {
-						sender = client.Store.ID.User
-					} else {
-						sender = jid.User
-					}
-				} else {
-					sender = jid.User
-				}
-
-				// Store message
-				msgID := ""
-				if msg.Message.Key != nil && msg.Message.Key.ID != nil {
-					msgID = *msg.Message.Key.ID
-				}
-
-				// Get message timestamp
-				timestamp := time.Time{}
-				if ts := msg.Message.GetMessageTimestamp(); ts != 0 {
-					timestamp = time.Unix(int64(ts), 0)
-				} else {
-					continue
-				}
-
-				if placeholder {
-					// Never replace a message already stored for real.
-					var exists int
-					if messageStore.db.QueryRow(`SELECT 1 FROM messages WHERE id = ? AND chat_jid = ?`, msgID, chatJID).Scan(&exists) == nil {
-						continue
-					}
-				}
-				err = messageStore.storeMessage(
-					msgID,
-					chatJID,
-					sender,
-					content,
-					timestamp,
-					isFromMe,
-					mediaType,
-					filename,
-					url,
-					mediaKey,
-					fileSHA256,
-					fileEncSHA256,
-					fileLength,
-					extractQuotedMessageID(msg.Message.Message),
-					placeholder,
-				)
-				if err != nil {
-					logger.Warnf("Failed to store history message: %v", err)
-				} else {
-					syncedCount++
-					// Log successful message storage (content only when WHATSAPP_LOG_CONTENT is on)
-					if !logContent {
-						// counted in syncedCount; summarised at the end of the sync
-					} else if mediaType != "" {
-						logger.Infof("Stored message: [%s] %s -> %s: [%s: %s] %s",
-							timestamp.Format("2006-01-02 15:04:05"), cleanForLog(sender), chatJID, mediaType, cleanForLog(filename), cleanForLog(content))
-					} else {
-						logger.Infof("Stored message: [%s] %s -> %s: %s",
-							timestamp.Format("2006-01-02 15:04:05"), cleanForLog(sender), chatJID, cleanForLog(content))
-					}
-				}
-			}
+		stored, oldest := messageStore.storeHistoryConversation(jid, name, ownUser, conversation, logger)
+		syncedCount += stored
+		if onDemand {
+			backfills.answered(chatJID, len(conversation.GetMessages()), stored, oldest)
 		}
 	}
 
@@ -1914,40 +1870,152 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 	mergeKnownPNChats(client, messageStore, logger)
 }
 
-// Request history sync from the server
-func requestHistorySync(client *whatsmeow.Client) {
-	if client == nil {
-		fmt.Println("Client is not initialized. Cannot request history sync.")
-		return
+// storeHistoryConversation stores the messages of one conversation of a
+// history sync under chat (already made canonical), the owner's own messages
+// included. It returns how many it stored and the oldest message the sync
+// carried for the chat, which anchors the next on-demand request.
+func (store *MessageStore) storeHistoryConversation(chat types.JID, name, ownUser string,
+	conversation *waHistorySync.Conversation, logger waLog.Logger) (int, *historyAnchor) {
+	chatJID := chat.String()
+	messages := conversation.GetMessages()
+	if len(messages) == 0 {
+		return 0, nil
 	}
-
-	if !client.IsConnected() {
-		fmt.Println("Client is not connected. Please ensure you are connected to WhatsApp first.")
-		return
-	}
-
-	if client.Store.ID == nil {
-		fmt.Println("Client is not logged in. Please scan the QR code first.")
-		return
-	}
-
-	// Build and send a history sync request
-	historyMsg := client.BuildHistorySyncRequest(nil, 100)
-	if historyMsg == nil {
-		fmt.Println("Failed to build history sync request.")
-		return
-	}
-
-	_, err := client.SendMessage(context.Background(), types.JID{
-		Server: "s.whatsapp.net",
-		User:   "status",
-	}, historyMsg)
-
+	// The chat as the phone named it, for an anchor the phone will recognise.
+	phoneChat, err := types.ParseJID(conversation.GetID())
 	if err != nil {
-		fmt.Printf("Failed to request history sync: %v\n", err)
-	} else {
-		fmt.Println("History sync requested. Waiting for server response...")
+		phoneChat = chat
 	}
+
+	// Update chat with the latest message timestamp. The first message
+	// is not always usable (or the newest), and skipping the whole
+	// conversation for it lost every message in it.
+	var latest uint64
+	var oldest *historyAnchor
+	for _, m := range messages {
+		wm := m.GetMessage()
+		ts := wm.GetMessageTimestamp()
+		if ts > latest {
+			latest = ts
+		}
+		if ts != 0 && wm.GetKey().GetID() != "" && (oldest == nil || int64(ts) < oldest.Time.Unix()) {
+			oldest = &historyAnchor{Chat: phoneChat, ID: wm.GetKey().GetID(), FromMe: wm.GetKey().GetFromMe(), Time: time.Unix(int64(ts), 0)}
+		}
+	}
+	if latest == 0 {
+		return 0, oldest
+	}
+	if err := store.StoreChat(chatJID, name, time.Unix(int64(latest), 0)); err != nil {
+		logger.Warnf("Failed to store chat %s from history sync: %v", chatJID, err)
+		return 0, oldest
+	}
+
+	syncedCount := 0
+	for _, msg := range messages {
+		if msg == nil || msg.Message == nil {
+			continue
+		}
+
+		// Extract text content
+		// Same path as live messages. Duplicating the extraction here
+		// meant captions were dropped only for history-synced messages,
+		// which is the harder half of the bug to notice.
+		content := extractTextContent(msg.Message.Message)
+
+		// Extract media info
+		var mediaType, filename, url string
+		var mediaKey, fileSHA256, fileEncSHA256 []byte
+		var fileLength uint64
+
+		if msg.Message.Message != nil {
+			mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength = extractMediaInfo(msg.Message.Message)
+		}
+
+		// Log the message content for debugging
+		if logContent {
+			logger.Infof("Message content: %v, Media Type: %v", cleanForLog(content), mediaType)
+		}
+
+		// Skip messages with no content and no media, unless a person
+		// wrote them in a shape not understood yet: those are kept as
+		// a flagged placeholder, as live messages are, so a from-me
+		// message is never missing without a trace.
+		placeholder := false
+		if content == "" && mediaType == "" {
+			var keep bool
+			content, placeholder, keep = unreadableContent(msg.Message.Message)
+			if !keep {
+				continue
+			}
+		}
+
+		// Determine sender
+		var sender string
+		isFromMe := false
+		if msg.Message.Key != nil {
+			if msg.Message.Key.FromMe != nil {
+				isFromMe = *msg.Message.Key.FromMe
+			}
+			if !isFromMe && msg.Message.Key.Participant != nil && *msg.Message.Key.Participant != "" {
+				sender = *msg.Message.Key.Participant
+			} else if isFromMe {
+				sender = ownUser
+			} else {
+				sender = chat.User
+			}
+		} else {
+			sender = chat.User
+		}
+
+		// Store message
+		msgID := ""
+		if msg.Message.Key != nil && msg.Message.Key.ID != nil {
+			msgID = *msg.Message.Key.ID
+		}
+
+		// Get message timestamp
+		timestamp := time.Time{}
+		if ts := msg.Message.GetMessageTimestamp(); ts != 0 {
+			timestamp = time.Unix(int64(ts), 0)
+		} else {
+			continue
+		}
+
+		// A placeholder never replaces a message stored for real (storeMessage).
+		err := store.storeMessage(
+			msgID,
+			chatJID,
+			sender,
+			content,
+			timestamp,
+			isFromMe,
+			mediaType,
+			filename,
+			url,
+			mediaKey,
+			fileSHA256,
+			fileEncSHA256,
+			fileLength,
+			extractQuotedMessageID(msg.Message.Message),
+			placeholder,
+		)
+		if err != nil {
+			logger.Warnf("Failed to store history message %s in %s: %v", msgID, chatJID, err)
+		} else {
+			syncedCount++
+			// Log successful message storage (content only when WHATSAPP_LOG_CONTENT is on)
+			if !logContent {
+				// counted in syncedCount; summarised at the end of the sync
+			} else if mediaType != "" {
+				logger.Infof("Stored message: [%s] %s -> %s: [%s: %s] %s",
+					timestamp.Format("2006-01-02 15:04:05"), cleanForLog(sender), chatJID, mediaType, cleanForLog(filename), cleanForLog(content))
+			} else {
+				logger.Infof("Stored message: [%s] %s -> %s: %s",
+					timestamp.Format("2006-01-02 15:04:05"), cleanForLog(sender), chatJID, cleanForLog(content))
+			}
+		}
+	}
+	return syncedCount, oldest
 }
 
 // analyzeOggOpus tries to extract duration and generate a simple waveform from an Ogg Opus file
@@ -2149,7 +2217,7 @@ func hasUserVisiblePayload(msg *waProto.Message) bool {
 // one whose keys were not shared yet). Before this they vanished without a
 // trace. When whatsmeow's retry succeeds the real message arrives under the
 // same ID and chat and replaces the placeholder (INSERT OR REPLACE).
-func storeUndecryptable(client *whatsmeow.Client, messageStore *MessageStore, evt *events.UndecryptableMessage, logger waLog.Logger) {
+func storeUndecryptable(client *whatsmeow.Client, messageStore *MessageStore, evt *events.UndecryptableMessage, logger waLog.Logger) bool {
 	own, ownLID := ownJIDs(client)
 	chat, alt := chatForMessage(evt.Info, own, ownLID)
 	chatJIDValue := canonicalChatJID(context.Background(), client.Store.LIDs, chat, alt)
@@ -2161,7 +2229,8 @@ func storeUndecryptable(client *whatsmeow.Client, messageStore *MessageStore, ev
 	}
 	name := GetChatName(client, messageStore, chatJIDValue, chatJID, nil, nameHint, logger)
 	if err := messageStore.StoreChat(chatJID, name, evt.Info.Timestamp); err != nil {
-		logger.Warnf("Failed to store chat: %v", err)
+		logger.Errorf("Failed to store chat %s for placeholder %s: %v", chatJID, evt.Info.ID, err)
+		return false
 	}
 	content := "[message could not be decrypted yet]"
 	if evt.IsUnavailable {
@@ -2170,12 +2239,14 @@ func storeUndecryptable(client *whatsmeow.Client, messageStore *MessageStore, ev
 	// Never replace a message that was already stored for real.
 	var exists int
 	if err := messageStore.db.QueryRow(`SELECT 1 FROM messages WHERE id = ? AND chat_jid = ?`, evt.Info.ID, chatJID).Scan(&exists); err == nil {
-		return
+		return true
 	}
 	noteAddressPair(client, messageStore, chat, alt, logger)
 	if err := messageStore.StorePlaceholder(evt.Info.ID, chatJID, sender, content, evt.Info.Timestamp, evt.Info.IsFromMe); err != nil {
-		logger.Warnf("Failed to store placeholder for %s: %v", evt.Info.ID, err)
+		logger.Errorf("Failed to store placeholder for %s: %v", evt.Info.ID, err)
+		return false
 	}
+	return true
 }
 
 // mergeKnownPNChats folds chats stored under a phone-number JID into the LID

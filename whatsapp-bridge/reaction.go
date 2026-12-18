@@ -76,13 +76,18 @@ func sendReaction(ctx context.Context, client *whatsmeow.Client, messageStore *M
 		}
 	}
 
-	if _, err := client.SendMessage(ctx, chat, client.BuildReaction(chat, senderJID, messageID, emoji)); err != nil {
+	reaction := client.BuildReaction(chat, senderJID, messageID, emoji)
+	resp, err := client.SendMessage(ctx, chat, reaction)
+	if err != nil {
 		return false, fmt.Sprintf("Error sending reaction: %v", err)
 	}
+	// Stored like a received reaction ("[reaction: 👍]"), which WhatsApp does
+	// not echo back to this device either.
+	note := storeSentMessage(client, messageStore, chat, reaction, resp)
 	if emoji == "" {
-		return true, "Reaction removed"
+		return true, "Reaction removed" + note
 	}
-	return true, fmt.Sprintf("Reaction %s sent", emoji)
+	return true, fmt.Sprintf("Reaction %s sent%s", emoji, note)
 }
 
 // registerReactHandler adds POST /api/react to the bridge API. It is served

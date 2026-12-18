@@ -260,6 +260,19 @@ Claude can access the following tools to interact with WhatsApp:
 - **send_file**: Send a file (image, video, raw audio, document) to a specified recipient
 - **send_audio_message**: Send an audio file as a WhatsApp voice message (requires the file to be an .ogg opus file or ffmpeg must be installed)
 - **download_media**: Download media from a WhatsApp message and get the file itself (and its local path)
+- **request_chat_history**: Ask your phone for a chat's missing messages (see [Missing messages](#missing-messages)); sends nothing to the chat, so read-only mode keeps it
+
+### Missing messages
+
+Every message is stored in `store/messages.db` as it goes by: what you receive, what you send from your phone or another linked device, and what you send through this server (`send_message`, `send_file`, `send_audio_message`, `react_to_message`; WhatsApp does not echo those back to the bridge, so the bridge stores them itself). A message is acknowledged to WhatsApp only once it is stored, so one the database could not take is delivered again on the next connection. A message the bridge could not decrypt is asked for from your phone.
+
+Messages from before that, from the first sync after pairing, or from while the bridge was offline for long can still be missing. `request_chat_history` (the bridge's `POST /api/backfill`: `chat_jid`, `pages` of 50 messages, 1 to 20, default 4, and an optional `before_message_id`) asks your phone for the messages before the chat's newest stored one, page after page further back, and stores both sides as the answers arrive, filling the gaps without duplicating what is there. Your phone must be online; the answers take a minute or so. It counts back from a stored message, so messages newer than the newest stored one come in with the next message of the chat instead.
+
+```bash
+curl -s -X POST http://127.0.0.1:8080/api/backfill \
+  -H "X-Bridge-Token: $WHATSAPP_BRIDGE_TOKEN" -H "Content-Type: application/json" \
+  -d '{"chat_jid": "123456789012345@lid", "pages": 4}'
+```
 
 ### Contact names
 

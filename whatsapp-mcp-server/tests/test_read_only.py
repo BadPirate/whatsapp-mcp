@@ -10,7 +10,7 @@ SEND_TOOLS = {"send_message", "send_file", "send_audio_message", "react_to_messa
 READ_TOOLS = {
     "search_contacts", "list_messages", "list_chats", "get_chat", "get_direct_chat_by_contact",
     "get_contact_chats", "get_last_interaction", "get_message_context", "download_media",
-    "list_contacts", "check_whatsapp_numbers",
+    "list_contacts", "check_whatsapp_numbers", "request_chat_history",
 }
 
 
