@@ -249,21 +249,29 @@ def request_chat_history(
     chat_jid: Annotated[str, Field(description="The chat's JID, as list_chats or list_messages give it (a @lid, @s.whatsapp.net or @g.us address)")],
     pages: Annotated[int, Field(ge=1, le=20, description="Pages of 50 messages to ask for, newest first")] = 4,
     before_message_id: Annotated[Optional[str], Field(description="Start before this stored message instead of the chat's newest")] = None,
+    message_ids: Annotated[Optional[List[str]], Field(max_length=50, description="Ids of this chat's messages to fetch by id, such as a message_id send_message gave")] = None,
 ) -> Dict[str, Any]:
     """Fetch a WhatsApp chat's missing messages from the owner's phone (history backfill).
 
     Use it when a chat's stored history has gaps: messages the owner sent from the phone or
     through this server before they were stored, or anything from while the bridge was offline.
-    The bridge asks the phone for the 50 messages before the chat's newest stored message (or
-    before_message_id), then page after page further back, and stores both sides as the answers
-    arrive. Nothing is sent to the chat or its members. The phone must be online; the answers
-    take a minute or so, so read the chat again with list_messages after that. Messages newer
-    than the newest stored one are not covered; they come in when the next message arrives.
+    Two ways, both at once:
+    - By id, for messages newer than the newest stored one too: the bridge asks the phone for
+      each message of the chat it knows the id of but has not stored (ids WhatsApp's session
+      kept when the message arrived, ids that stored replies quote, and message_ids).
+    - By page: the 50 messages before the chat's newest stored message (or before_message_id),
+      then page after page further back. WhatsApp only counts back from a message the phone
+      knows, so a page never reaches past the newest stored message.
+    A message the bridge sent before it stored its sends is found only by its id (message_ids),
+    or by a page once a later message of the chat is stored.
 
-    Returns success, a status message, the chat JID it is stored under and the message it
-    counts back from.
+    Nothing is sent to the chat or its members. The phone must be online; the answers take a
+    minute or so, so read the chat again with list_messages after that.
+
+    Returns success, a status message, the chat JID it is stored under, the message it counts
+    back from and how many messages it asked for by id.
     """
-    success, body = whatsapp_request_chat_history(chat_jid, pages, before_message_id or "")
+    success, body = whatsapp_request_chat_history(chat_jid, pages, before_message_id or "", message_ids or [])
     return {"success": success, **body}
 
 

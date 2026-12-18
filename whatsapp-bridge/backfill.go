@@ -18,6 +18,26 @@ package main
 // one on the oldest message of the previous answer. Asking is only done on
 // request (POST /api/backfill, the MCP tool request_chat_history), never on a
 // timer.
+//
+// The request only counts BACK from a message the phone knows (its fields are
+// the "oldest" message's id, direction and time; mautrix-whatsapp uses it for
+// backwards backfill only, and the one public attempt with a made-up id and
+// the current time got no answer, whatsmeow#654). It cannot reach messages
+// newer than the newest one stored. Those come back two other ways:
+//
+//   - by id: the phone answers a placeholder resend request (the one whatsmeow
+//     sends for a message it could not decrypt) with its full copy of any
+//     message it holds. The ids come from whatsmeow's own session store, which
+//     records the id of every decrypted message that carries a message secret
+//     (what phones send nowadays) whether or not messages.db kept it; from
+//     replies in the chat that quote a message not stored; and from the caller
+//     (the message_id send_message answered). See missingMessageRefs.
+//   - by a newer anchor: once any later message of the chat is stored (the
+//     next one sent or received), the ordinary backfill counts back across
+//     the gap from it.
+//
+// For a LID chat the request names the phone-number chat, as mautrix-whatsapp
+// does: the phone files its history by phone number.
 
 import (
 	"context"
@@ -31,6 +51,7 @@ import (
 	"time"
 
 	"go.mau.fi/whatsmeow"
+	waProto "go.mau.fi/whatsmeow/binary/proto"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waHistorySync"
 	"go.mau.fi/whatsmeow/types"
@@ -48,6 +69,10 @@ const (
 	backfillAnswerWait = 3 * time.Minute
 	// backfillSendTimeout bounds sending one request to the phone.
 	backfillSendTimeout = 30 * time.Second
+	// fetchByIDMax bounds the messages one call asks for by id, and
+	// fetchByIDBatch how many keys go in one request to the phone.
+	fetchByIDMax   = 50
+	fetchByIDBatch = 10
 )
 
 // historyAnchor is a message a history request counts back from.
@@ -131,6 +156,7 @@ func (store *MessageStore) historyAnchorFor(chatJIDs []string, beforeID string) 
 type backfillJob struct {
 	pagesLeft int    // requests still to send after the one waiting
 	anchorID  string // the message the waiting request counts back from
+	requestID string // the waiting request's id, which its answer names
 	asked     time.Time
 	pages     int // answers received
 	received  int // messages the answers carried
@@ -141,8 +167,9 @@ type backfillJob struct {
 type backfiller struct {
 	mu   sync.Mutex
 	jobs map[string]*backfillJob
-	// send asks the phone for count messages before anchor.
-	send func(anchor historyAnchor, count int) error
+	// send asks the phone for count messages before anchor and returns the
+	// request's id.
+	send func(anchor historyAnchor, count int) (string, error)
 	now  func() time.Time
 	logf func(format string, args ...any)
 }
@@ -189,10 +216,11 @@ func (b *backfiller) start(chat string, anchor historyAnchor, pages int) error {
 	if job, ok := b.jobs[chat]; ok && b.clock().Sub(job.asked) < backfillAnswerWait {
 		return errBackfillRunning
 	}
-	if err := b.send(anchor, backfillPageSize); err != nil {
+	id, err := b.send(anchor, backfillPageSize)
+	if err != nil {
 		return err
 	}
-	b.jobs[chat] = &backfillJob{pagesLeft: pages - 1, anchorID: anchor.ID, asked: b.clock()}
+	b.jobs[chat] = &backfillJob{pagesLeft: pages - 1, anchorID: anchor.ID, requestID: id, asked: b.clock()}
 	return nil
 }
 
@@ -215,14 +243,35 @@ func (b *backfiller) answered(chat string, received, stored int, oldest *history
 		b.log("Backfill of %s done: %d pages, %d messages received, %d stored", chat, job.pages, job.received, job.stored)
 		return
 	}
-	if err := b.send(*oldest, backfillPageSize); err != nil {
+	id, err := b.send(*oldest, backfillPageSize)
+	if err != nil {
 		delete(b.jobs, chat)
 		b.log("Backfill of %s stopped after %d pages: %v", chat, job.pages, err)
 		return
 	}
 	job.pagesLeft--
 	job.anchorID = oldest.ID
+	job.requestID = id
 	job.asked = b.clock()
+}
+
+// sessionAnswered ends the backfill still waiting on request sessionID once
+// the phone's answer to it is in: an answer that carried nothing for the chat
+// (the phone has no more, or does not know the anchor) names the request but
+// no conversation, and would otherwise leave the backfill waiting.
+func (b *backfiller) sessionAnswered(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for chat, job := range b.jobs {
+		if job.requestID == sessionID {
+			delete(b.jobs, chat)
+			b.log("Backfill of %s done: the phone had nothing before message %s (%d pages, %d messages stored)",
+				chat, job.anchorID, job.pages, job.stored)
+		}
+	}
 }
 
 // status describes a chat's running backfill, or "" when there is none.
@@ -237,6 +286,41 @@ func (b *backfiller) status(chat string) string {
 		job.pages, job.stored, job.pagesLeft)
 }
 
+// pnResolver is the part of whatsmeow's LID store that maps a LID back.
+type pnResolver interface {
+	GetPNForLID(ctx context.Context, lid types.JID) (types.JID, error)
+}
+
+// otherAddress is the contact's other address for a direct chat: the phone
+// number for a LID, the LID for a phone number; empty when unknown or for
+// a group.
+func otherAddress(ctx context.Context, r lidResolver, chat types.JID) types.JID {
+	switch chat.Server {
+	case types.HiddenUserServer:
+		if p, ok := r.(pnResolver); ok && p != nil {
+			if pn, err := p.GetPNForLID(ctx, chat); err == nil && pn.User != "" {
+				return pn.ToNonAD()
+			}
+		}
+	case types.DefaultUserServer:
+		if lid := canonicalChatJID(ctx, r, chat, types.EmptyJID); lid != chat {
+			return lid
+		}
+	}
+	return types.EmptyJID
+}
+
+// historyRequestChat is the chat a history request names: the phone-number
+// chat for a LID chat when the number is known, as the phone files history.
+func historyRequestChat(ctx context.Context, r lidResolver, chat types.JID) types.JID {
+	if chat.Server == types.HiddenUserServer {
+		if pn := otherAddress(ctx, r, chat); !pn.IsEmpty() {
+			return pn
+		}
+	}
+	return chat
+}
+
 // historyRequest is the on-demand history request for count messages before a.
 func historyRequest(client *whatsmeow.Client, a historyAnchor, count int) *waE2E.Message {
 	return client.BuildHistorySyncRequest(&types.MessageInfo{
@@ -247,15 +331,175 @@ func historyRequest(client *whatsmeow.Client, a historyAnchor, count int) *waE2E
 }
 
 // historyRequestSender sends on-demand history requests to the owner's phone.
-func historyRequestSender(client *whatsmeow.Client) func(historyAnchor, int) error {
-	return func(a historyAnchor, count int) error {
+func historyRequestSender(client *whatsmeow.Client) func(historyAnchor, int) (string, error) {
+	return func(a historyAnchor, count int) (string, error) {
 		if !client.IsConnected() {
-			return errors.New("not connected to WhatsApp")
+			return "", errors.New("not connected to WhatsApp")
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), backfillSendTimeout)
 		defer cancel()
-		if _, err := client.SendPeerMessage(ctx, historyRequest(client, a, count)); err != nil {
-			return fmt.Errorf("asking the phone for history: %w", err)
+		resp, err := client.SendPeerMessage(ctx, historyRequest(client, a, count))
+		if err != nil {
+			return "", fmt.Errorf("asking the phone for history: %w", err)
+		}
+		return resp.ID, nil
+	}
+}
+
+// messageRef names a message the phone is asked for by id: its chat, its
+// sender (empty for the owner's own) and id, the key the phone looks it up by.
+type messageRef struct {
+	Chat   types.JID
+	Sender types.JID
+	ID     string
+}
+
+// secretRef is a row of whatsmeow's message secret table.
+type secretRef struct {
+	Chat, Sender, ID string
+}
+
+// sessionSecretRefs lists, newest first, the messages whatsmeow recorded a
+// message secret for in the given chats. whatsmeow writes the row while it
+// decrypts the message, before the bridge sees it, so a message the bridge
+// did not store still has its id here.
+func sessionSecretRefs(db *sql.DB, chats []string) ([]secretRef, error) {
+	if db == nil || len(chats) == 0 {
+		return nil, nil
+	}
+	args := make([]any, len(chats))
+	for i, c := range chats {
+		args[i] = c
+	}
+	rows, err := db.Query(`SELECT chat_jid, sender_jid, message_id FROM whatsmeow_message_secrets
+		WHERE chat_jid IN (?`+strings.Repeat(", ?", len(chats)-1)+`) ORDER BY rowid DESC LIMIT 2000`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []secretRef
+	for rows.Next() {
+		var r secretRef
+		if err := rows.Scan(&r.Chat, &r.Sender, &r.ID); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (store *MessageStore) hasMessage(id string) bool {
+	var one int
+	return store.db.QueryRow(`SELECT 1 FROM messages WHERE id = ? LIMIT 1`, id).Scan(&one) == nil
+}
+
+// missingMessageRefs lists the messages of a chat to ask the phone for by id,
+// at most fetchByIDMax, none of them in messages.db:
+//
+//   - the ids the caller names (a message_id send_message answered); their
+//     direction is not known, so each is asked as the owner's and as the
+//     contact's (direct chats), under both of the chat's addresses;
+//   - the messages whatsmeow recorded a secret for (secrets), newest first;
+//   - messages the chat's stored replies quote.
+//
+// chats are the chat's addresses, the stored one first.
+func (store *MessageStore) missingMessageRefs(chats []types.JID, ids []string, secrets []secretRef) ([]messageRef, error) {
+	var out []messageRef
+	seen := map[string]bool{}
+	take := func(id string) bool {
+		if id == "" || seen[id] || len(seen) >= fetchByIDMax || store.hasMessage(id) {
+			return false
+		}
+		seen[id] = true
+		return true
+	}
+	// Asked both ways: as the owner's message and, in a direct chat, the contact's.
+	bothWays := func(id string) {
+		for _, c := range chats {
+			out = append(out, messageRef{Chat: c, ID: id})
+			if c.Server == types.DefaultUserServer || c.Server == types.HiddenUserServer {
+				out = append(out, messageRef{Chat: c, Sender: c, ID: id})
+			}
+		}
+	}
+	for _, id := range ids {
+		if take(strings.TrimSpace(id)) {
+			bothWays(strings.TrimSpace(id))
+		}
+	}
+	for _, r := range secrets {
+		chat, err1 := types.ParseJID(r.Chat)
+		sender, err2 := types.ParseJID(r.Sender)
+		if err1 != nil || err2 != nil || !take(r.ID) {
+			continue
+		}
+		out = append(out, messageRef{Chat: chat, Sender: sender, ID: r.ID})
+	}
+	if len(chats) > 0 {
+		args := make([]any, len(chats))
+		for i, c := range chats {
+			args[i] = c.String()
+		}
+		rows, err := store.db.Query(`SELECT DISTINCT quoted_message_id FROM messages
+			WHERE chat_jid IN (?`+strings.Repeat(", ?", len(chats)-1)+`) AND quoted_message_id IS NOT NULL AND quoted_message_id != ''
+			ORDER BY timestamp DESC`, args...)
+		if err != nil {
+			return out, err
+		}
+		var quoted []string
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return out, err
+			}
+			quoted = append(quoted, id)
+		}
+		rows.Close()
+		for _, id := range quoted {
+			if take(id) {
+				bothWays(id)
+			}
+		}
+	}
+	return out, nil
+}
+
+// placeholderResendRequest asks the phone for its copies of the given
+// messages. Its answer arrives as ordinary message events (UnavailableRequestID
+// set), which handleMessage stores at the messages' own times.
+func placeholderResendRequest(client *whatsmeow.Client, refs []messageRef) *waE2E.Message {
+	reqs := make([]*waE2E.PeerDataOperationRequestMessage_PlaceholderMessageResendRequest, 0, len(refs))
+	for _, r := range refs {
+		reqs = append(reqs, &waE2E.PeerDataOperationRequestMessage_PlaceholderMessageResendRequest{
+			MessageKey: client.BuildMessageKey(r.Chat, r.Sender, r.ID),
+		})
+	}
+	return &waProto.Message{
+		ProtocolMessage: &waE2E.ProtocolMessage{
+			Type: waE2E.ProtocolMessage_PEER_DATA_OPERATION_REQUEST_MESSAGE.Enum(),
+			PeerDataOperationRequestMessage: &waE2E.PeerDataOperationRequestMessage{
+				PeerDataOperationRequestType:    waE2E.PeerDataOperationRequestType_PLACEHOLDER_MESSAGE_RESEND.Enum(),
+				PlaceholderMessageResendRequest: reqs,
+			},
+		},
+	}
+}
+
+// resendRequester sends placeholder resend requests, fetchByIDBatch keys each.
+func resendRequester(client *whatsmeow.Client) func([]messageRef) error {
+	return func(refs []messageRef) error {
+		if !client.IsConnected() {
+			return errors.New("not connected to WhatsApp")
+		}
+		for i := 0; i < len(refs); i += fetchByIDBatch {
+			batch := refs[i:min(i+fetchByIDBatch, len(refs))]
+			ctx, cancel := context.WithTimeout(context.Background(), backfillSendTimeout)
+			_, err := client.SendPeerMessage(ctx, placeholderResendRequest(client, batch))
+			cancel()
+			if err != nil {
+				return fmt.Errorf("asking the phone for messages by id: %w", err)
+			}
 		}
 		return nil
 	}
@@ -269,6 +513,9 @@ type BackfillRequest struct {
 	// BeforeMessageID anchors the first page on this stored message instead
 	// of the chat's newest.
 	BeforeMessageID string `json:"before_message_id,omitempty"`
+	// MessageIDs are messages of the chat to ask for by id, such as the
+	// message_id send_message answered (at most 50).
+	MessageIDs []string `json:"message_ids,omitempty"`
 }
 
 // BackfillResponse is the answer of POST /api/backfill.
@@ -278,19 +525,36 @@ type BackfillResponse struct {
 	ChatJID         string `json:"chat_jid,omitempty"`
 	AnchorMessageID string `json:"anchor_message_id,omitempty"`
 	AnchorTime      string `json:"anchor_time,omitempty"`
+	// AskedByID is how many messages not in the store were asked for by id.
+	AskedByID int `json:"asked_by_id"`
 }
 
-// startBackfill resolves the chat, finds the anchor and asks for the first page.
-func startBackfill(ctx context.Context, r lidResolver, store *MessageStore, b *backfiller, req BackfillRequest) (BackfillResponse, int) {
+// backfillDeps is what startBackfill reaches outside messages.db.
+type backfillDeps struct {
+	lids    lidResolver
+	b       *backfiller
+	secrets func(chats []string) ([]secretRef, error) // whatsmeow's message secrets
+	resend  func([]messageRef) error                  // asks the phone by id
+}
+
+// startBackfill resolves the chat, asks the phone for the messages it knows
+// are missing by id, and for pages of history before the anchor.
+func startBackfill(ctx context.Context, store *MessageStore, d backfillDeps, req BackfillRequest) (BackfillResponse, int) {
 	given, err := types.ParseJID(strings.TrimSpace(req.ChatJID))
 	if err != nil || given.User == "" {
 		return BackfillResponse{Message: "chat_jid must be a chat JID, such as 123@lid, 31612345678@s.whatsapp.net or 123-456@g.us"}, http.StatusBadRequest
 	}
 	given = given.ToNonAD()
-	chat := canonicalChatJID(ctx, r, given, types.EmptyJID)
-	jids := []string{chat.String()}
-	if given != chat {
-		jids = append(jids, given.String())
+	chat := canonicalChatJID(ctx, d.lids, given, types.EmptyJID)
+	chats := []types.JID{chat}
+	if other := otherAddress(ctx, d.lids, chat); !other.IsEmpty() {
+		chats = append(chats, other)
+	} else if given != chat {
+		chats = append(chats, given)
+	}
+	jids := make([]string, len(chats))
+	for i, c := range chats {
+		jids[i] = c.String()
 	}
 	pages := req.Pages
 	if pages == 0 {
@@ -299,39 +563,78 @@ func startBackfill(ctx context.Context, r lidResolver, store *MessageStore, b *b
 	if pages < 1 || pages > backfillMaxPages {
 		return BackfillResponse{Message: fmt.Sprintf("pages must be between 1 and %d", backfillMaxPages)}, http.StatusBadRequest
 	}
-	if s := b.status(chat.String()); s != "" {
-		return BackfillResponse{Message: "A backfill of this chat is already running: " + s, ChatJID: chat.String()}, http.StatusConflict
+	if len(req.MessageIDs) > fetchByIDMax {
+		return BackfillResponse{Message: fmt.Sprintf("at most %d message_ids", fetchByIDMax)}, http.StatusBadRequest
 	}
+	resp := BackfillResponse{ChatJID: chat.String()}
 
-	anchor, err := store.historyAnchorFor(jids, strings.TrimSpace(req.BeforeMessageID))
-	if errors.Is(err, sql.ErrNoRows) {
-		if req.BeforeMessageID != "" {
-			return BackfillResponse{Message: "before_message_id is not a stored message of this chat", ChatJID: chat.String()}, http.StatusNotFound
+	// By id: what the phone holds and messages.db does not, newer than the
+	// newest stored message included.
+	var secrets []secretRef
+	if d.secrets != nil {
+		if secrets, err = d.secrets(jids); err != nil {
+			d.b.log("Reading message ids from the session store failed: %v", err)
 		}
-		return BackfillResponse{Message: "No message of this chat is stored yet to count back from; send or receive one first", ChatJID: chat.String()}, http.StatusNotFound
-	} else if err != nil {
-		return BackfillResponse{Message: fmt.Sprintf("Error finding the chat's messages: %v", err)}, http.StatusInternalServerError
+	}
+	refs, err := store.missingMessageRefs(chats, req.MessageIDs, secrets)
+	if err != nil {
+		return BackfillResponse{Message: fmt.Sprintf("Error finding the chat's missing messages: %v", err)}, http.StatusInternalServerError
+	}
+	var notes []string
+	if len(refs) > 0 && d.resend != nil {
+		ids := map[string]bool{}
+		for _, r := range refs {
+			ids[r.ID] = true
+		}
+		if err := d.resend(refs); err != nil {
+			notes = append(notes, fmt.Sprintf("Could not ask the phone for %d missing messages by id: %v.", len(ids), err))
+		} else {
+			resp.AskedByID = len(ids)
+			notes = append(notes, fmt.Sprintf("Asked the phone for %d messages by id that are not stored.", len(ids)))
+		}
 	}
 
-	if err := b.start(chat.String(), *anchor, pages); errors.Is(err, errBackfillRunning) {
-		return BackfillResponse{Message: err.Error(), ChatJID: chat.String()}, http.StatusConflict
-	} else if err != nil {
-		return BackfillResponse{Message: fmt.Sprintf("Could not ask the phone: %v", err), ChatJID: chat.String()}, http.StatusBadGateway
+	// Pages before the anchor.
+	anchor, err := store.historyAnchorFor(jids, strings.TrimSpace(req.BeforeMessageID))
+	switch {
+	case errors.Is(err, sql.ErrNoRows) && req.BeforeMessageID != "":
+		return BackfillResponse{Message: "before_message_id is not a stored message of this chat", ChatJID: chat.String()}, http.StatusNotFound
+	case errors.Is(err, sql.ErrNoRows):
+		notes = append(notes, "No message of this chat is stored yet to count back from.")
+	case err != nil:
+		return BackfillResponse{Message: fmt.Sprintf("Error finding the chat's messages: %v", err)}, http.StatusInternalServerError
+	default:
+		resp.AnchorMessageID = anchor.ID
+		resp.AnchorTime = anchor.Time.UTC().Format(time.RFC3339)
+		anchor.Chat = historyRequestChat(ctx, d.lids, anchor.Chat)
+		if s := d.b.status(chat.String()); s != "" {
+			notes = append(notes, "A backfill of this chat is already running: "+s+".")
+		} else if err := d.b.start(chat.String(), *anchor, pages); err != nil {
+			notes = append(notes, fmt.Sprintf("Could not ask the phone for history: %v.", err))
+		} else {
+			notes = append(notes, fmt.Sprintf("Asked the phone for up to %d messages (%d pages) before message %s of %s.",
+				pages*backfillPageSize, pages, anchor.ID, resp.AnchorTime))
+			resp.Success = true
+		}
 	}
-	return BackfillResponse{
-		Success: true,
-		Message: fmt.Sprintf("Asked the phone for up to %d messages (%d pages) before message %s of %s. "+
-			"The phone must be online; its answers arrive within a minute or so and are stored as they come, "+
-			"so read the chat again after that.",
-			pages*backfillPageSize, pages, anchor.ID, anchor.Time.UTC().Format(time.RFC3339)),
-		ChatJID:         chat.String(),
-		AnchorMessageID: anchor.ID,
-		AnchorTime:      anchor.Time.UTC().Format(time.RFC3339),
-	}, http.StatusOK
+	if resp.AskedByID > 0 {
+		resp.Success = true
+	}
+	notes = append(notes, "The phone must be online; its answers arrive within a minute or so and are stored as they come, "+
+		"so read the chat again after that. History pages only reach back from the newest stored message: "+
+		"a message newer than that comes back by id, or with a page counted back from the next message stored.")
+	resp.Message = strings.Join(notes, " ")
+	if !resp.Success {
+		if anchor == nil && len(refs) == 0 {
+			return resp, http.StatusNotFound
+		}
+		return resp, http.StatusConflict
+	}
+	return resp, http.StatusOK
 }
 
 // registerBackfillHandler adds POST /api/backfill, behind the bridge token.
-func registerBackfillHandler(mux *http.ServeMux, client *whatsmeow.Client, store *MessageStore) {
+func registerBackfillHandler(mux *http.ServeMux, client *whatsmeow.Client, store *MessageStore, sessionDB *sql.DB) {
 	mux.HandleFunc("/api/backfill", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -342,12 +645,16 @@ func registerBackfillHandler(mux *http.ServeMux, client *whatsmeow.Client, store
 			http.Error(w, "Invalid request format", http.StatusBadRequest)
 			return
 		}
-		var lids lidResolver
-		if client != nil && client.Store != nil && client.Store.LIDs != nil {
-			lids = client.Store.LIDs
+		d := backfillDeps{
+			b:       backfills,
+			secrets: func(chats []string) ([]secretRef, error) { return sessionSecretRefs(sessionDB, chats) },
+			resend:  resendRequester(client),
 		}
-		resp, status := startBackfill(r.Context(), lids, store, backfills, req)
-		fmt.Println("Backfill requested", resp.Success, resp.ChatJID)
+		if client != nil && client.Store != nil && client.Store.LIDs != nil {
+			d.lids = client.Store.LIDs
+		}
+		resp, status := startBackfill(r.Context(), store, d, req)
+		fmt.Println("Backfill requested", resp.Success, resp.ChatJID, resp.AskedByID)
 		writeJSON(w, status, resp)
 	})
 }

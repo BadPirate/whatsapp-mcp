@@ -1176,12 +1176,16 @@ def set_contact_name(contact: str, name: str) -> Tuple[bool, str]:
     return ok, body.get("message", "Unknown response")
 
 
-def request_chat_history(chat_jid: str, pages: int = 4, before_message_id: str = "") -> Tuple[bool, dict]:
+def request_chat_history(
+    chat_jid: str, pages: int = 4, before_message_id: str = "", message_ids: Optional[List[str]] = None
+) -> Tuple[bool, dict]:
     """Ask the owner's phone for a chat's history, to fill messages missing from the store.
 
-    The bridge sends the phone an on-demand history request for 50 messages before the chat's
-    newest stored message (or before_message_id), page after page. The phone answers within a
-    minute or so while it is online, and the bridge stores both sides of the chat as they come.
+    The bridge asks the phone by id for the chat's messages it knows of but has not stored
+    (newer than the newest stored one included: ids its session store kept, ids stored replies
+    quote, and message_ids), and for 50 messages before the chat's newest stored message (or
+    before_message_id), page after page. The phone answers within a minute or so while it is
+    online, and the bridge stores both sides of the chat as they come.
 
     Returns (success, the bridge's answer, or {"message": why}).
     """
@@ -1191,6 +1195,11 @@ def request_chat_history(chat_jid: str, pages: int = 4, before_message_id: str =
     payload = {"chat_jid": chat_jid, "pages": pages}
     if before_message_id:
         payload["before_message_id"] = before_message_id
+    ids = [i.strip() for i in (message_ids or []) if i and i.strip()]
+    if len(ids) > 50:
+        return False, {"message": "At most 50 message_ids at a time"}
+    if ids:
+        payload["message_ids"] = ids
     try:
         response = _post(f"{WHATSAPP_API_BASE_URL}/backfill", payload)
         try:

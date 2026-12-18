@@ -8,14 +8,17 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"go.mau.fi/whatsmeow"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
 	"go.mau.fi/whatsmeow/proto/waAdv"
+	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waHistorySync"
 	"go.mau.fi/whatsmeow/proto/waWeb"
 	"go.mau.fi/whatsmeow/store/sqlstore"
@@ -35,10 +38,16 @@ var (
 // newTestClient is a logged-in, never connected whatsmeow client on a scratch
 // session database, which knows the contact's LID for their phone number.
 func newTestClient(t *testing.T) *whatsmeow.Client {
+	client, _ := newTestClientAt(t)
+	return client
+}
+
+// newTestClientAt is newTestClient and the path of its session database.
+func newTestClientAt(t *testing.T) (*whatsmeow.Client, string) {
 	t.Helper()
 	ctx := context.Background()
-	container, err := sqlstore.New(ctx, "sqlite3",
-		"file:"+filepath.Join(t.TempDir(), "whatsapp.db")+"?_foreign_keys=on", waLog.Noop)
+	path := filepath.Join(t.TempDir(), "whatsapp.db")
+	container, err := sqlstore.New(ctx, "sqlite3", "file:"+path+"?_foreign_keys=on", waLog.Noop)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,7 +64,24 @@ func newTestClient(t *testing.T) *whatsmeow.Client {
 	if err := device.LIDs.PutLIDMapping(ctx, testContactLID, testContactPN); err != nil {
 		t.Fatal(err)
 	}
-	return whatsmeow.NewClient(device, waLog.Noop)
+	return whatsmeow.NewClient(device, waLog.Noop), path
+}
+
+// testLIDBook knows the contact's two addresses both ways.
+type testLIDBook struct{}
+
+func (testLIDBook) GetLIDForPN(_ context.Context, pn types.JID) (types.JID, error) {
+	if pn.User == testContactPN.User {
+		return testContactLID, nil
+	}
+	return types.EmptyJID, errors.New("none")
+}
+
+func (testLIDBook) GetPNForLID(_ context.Context, lid types.JID) (types.JID, error) {
+	if lid.User == testContactLID.User {
+		return testContactPN, nil
+	}
+	return types.EmptyJID, errors.New("none")
 }
 
 type row struct {
@@ -392,12 +418,12 @@ func TestBackfillPages(t *testing.T) {
 	var sent []historyAnchor
 	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
 	b := &backfiller{
-		send: func(a historyAnchor, count int) error {
+		send: func(a historyAnchor, count int) (string, error) {
 			if count != backfillPageSize {
 				t.Errorf("count = %d", count)
 			}
 			sent = append(sent, a)
-			return nil
+			return "REQ-" + a.ID, nil
 		},
 		now:  func() time.Time { return now },
 		logf: func(string, ...any) {},
@@ -440,6 +466,27 @@ func TestBackfillPages(t *testing.T) {
 		t.Errorf("same anchor: sent %d", len(sent))
 	}
 
+	// An answer that names the request but carries nothing for the chat
+	// ends it; one naming another request does not.
+	sent = nil
+	b.start(chat, first, 5)
+	b.sessionAnswered("REQ-OTHER")
+	if b.status(chat) == "" {
+		t.Error("ended by another request's answer")
+	}
+	b.sessionAnswered("REQ-A0")
+	if len(sent) != 1 || b.status(chat) != "" {
+		t.Errorf("answer without the chat: sent %d, status %q", len(sent), b.status(chat))
+	}
+	// After a page moved on, the first request's id no longer ends it.
+	b.start(chat, first, 5)
+	b.answered(chat, 50, 50, &historyAnchor{ID: "A1"})
+	b.sessionAnswered("REQ-A0")
+	if b.status(chat) == "" {
+		t.Error("ended by the previous page's answer")
+	}
+	b.sessionAnswered("REQ-A1")
+
 	// A phone that never answers does not block the chat for good.
 	b.start(chat, first, 2)
 	now = now.Add(backfillAnswerWait + time.Second)
@@ -453,11 +500,11 @@ func TestBackfillPages(t *testing.T) {
 }
 
 // POST /api/backfill finds the chat by either address and anchors on its
-// newest stored message (or the one named).
+// newest stored message (or the one named). The request names the chat by
+// phone number, as the phone files its history.
 func TestStartBackfill(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()
-	r := fakePNtoLID{testContactPN.User: testContactLID.User}
 	lid := testContactLID.String()
 	t0 := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
 	s.StoreChat(lid, "Alex", t0)
@@ -465,34 +512,176 @@ func TestStartBackfill(t *testing.T) {
 	s.StoreMessage("NEW", lid, testOwn.User, "newer", t0.Add(time.Hour), true, "", "", "", nil, nil, nil, 0, "")
 
 	var sent []historyAnchor
-	b := &backfiller{send: func(a historyAnchor, _ int) error { sent = append(sent, a); return nil }, logf: func(string, ...any) {}}
+	send := func(a historyAnchor, _ int) (string, error) { sent = append(sent, a); return "REQ", nil }
+	d := backfillDeps{lids: testLIDBook{}, b: &backfiller{send: send, logf: func(string, ...any) {}}}
 
-	resp, status := startBackfill(ctx, r, s, b, BackfillRequest{ChatJID: testContactPN.String()})
-	if status != http.StatusOK || !resp.Success || resp.ChatJID != lid || resp.AnchorMessageID != "NEW" {
+	resp, status := startBackfill(ctx, s, d, BackfillRequest{ChatJID: testContactPN.String()})
+	if status != http.StatusOK || !resp.Success || resp.ChatJID != lid || resp.AnchorMessageID != "NEW" || resp.AskedByID != 0 {
 		t.Fatalf("by phone number: %d %+v", status, resp)
 	}
-	if len(sent) != 1 || sent[0].ID != "NEW" || !sent[0].FromMe || sent[0].Chat != testContactLID || !sent[0].Time.Equal(t0.Add(time.Hour)) {
+	if len(sent) != 1 || sent[0].ID != "NEW" || !sent[0].FromMe || sent[0].Chat != testContactPN || !sent[0].Time.Equal(t0.Add(time.Hour)) {
 		t.Errorf("anchor = %+v", sent)
 	}
-	if _, status := startBackfill(ctx, r, s, b, BackfillRequest{ChatJID: lid}); status != http.StatusConflict {
-		t.Errorf("while running: %d", status)
+	if resp, status := startBackfill(ctx, s, d, BackfillRequest{ChatJID: lid}); status != http.StatusConflict || resp.Success {
+		t.Errorf("while running: %d %+v", status, resp)
 	}
 
-	b2 := &backfiller{send: func(a historyAnchor, _ int) error { sent = append(sent, a); return nil }, logf: func(string, ...any) {}}
-	resp, status = startBackfill(ctx, r, s, b2, BackfillRequest{ChatJID: lid, BeforeMessageID: "OLD", Pages: 2})
-	if status != http.StatusOK || resp.AnchorMessageID != "OLD" {
-		t.Errorf("named anchor: %d %+v", status, resp)
+	// Without the phone number the LID chat is asked for as it is.
+	d2 := backfillDeps{lids: fakePNtoLID{}, b: &backfiller{send: send, logf: func(string, ...any) {}}}
+	resp, status = startBackfill(ctx, s, d2, BackfillRequest{ChatJID: lid, BeforeMessageID: "OLD", Pages: 2})
+	if status != http.StatusOK || resp.AnchorMessageID != "OLD" || sent[len(sent)-1].Chat != testContactLID {
+		t.Errorf("named anchor: %d %+v %+v", status, resp, sent[len(sent)-1])
 	}
 
 	for name, req := range map[string]BackfillRequest{
-		"no chat":     {},
-		"bad pages":   {ChatJID: "2@lid", Pages: backfillMaxPages + 1},
-		"no messages": {ChatJID: "2@lid"},
-		"unknown id":  {ChatJID: "3@lid", BeforeMessageID: "NOPE"},
+		"no chat":      {},
+		"bad pages":    {ChatJID: "2@lid", Pages: backfillMaxPages + 1},
+		"no messages":  {ChatJID: "2@lid"},
+		"unknown id":   {ChatJID: "3@lid", BeforeMessageID: "NOPE"},
+		"too many ids": {ChatJID: lid, MessageIDs: make([]string, fetchByIDMax+1)},
 	} {
-		if resp, status := startBackfill(ctx, r, s, &backfiller{send: b.send}, req); resp.Success || status == http.StatusOK {
+		dd := backfillDeps{lids: testLIDBook{}, b: &backfiller{send: send}}
+		if resp, status := startBackfill(ctx, s, dd, req); resp.Success || status == http.StatusOK {
 			t.Errorf("%s: %d %+v", name, status, resp)
 		}
+	}
+}
+
+// A message newer than the newest stored one (the gap a history page cannot
+// reach) is asked for by id: the ids whatsmeow kept a message secret for, the
+// ids stored replies quote, and the ids the caller names; never one stored.
+func TestBackfillAsksForNewerMessagesByID(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	lid := testContactLID.String()
+	t0 := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	s.StoreChat(lid, "Alex", t0)
+	s.StoreMessage("STORED", lid, testContactLID.User, "hi", t0, false, "", "", "", nil, nil, nil, 0, "")
+	// A stored reply quoting a message that is not stored.
+	s.StoreMessage("REPLY", lid, testContactLID.User, "re", t0, false, "", "", "", nil, nil, nil, 0, "QUOTED")
+
+	// whatsmeow's session store kept a secret for the owner's later reply from
+	// the phone (under the LID chat) and a contact's message (under the phone
+	// number), and for the stored message.
+	client, path := newTestClientAt(t)
+	for _, m := range []struct {
+		chat, sender types.JID
+		id           string
+	}{
+		{testContactLID, testOwnLID, "STORED"},
+		{testContactPN, testContactPN, "THEIRS"},
+		{testContactLID, testOwnLID, "PHONE-REPLY"},
+		{types.NewJID("100000000000002", types.HiddenUserServer), testOwnLID, "OTHER-CHAT"},
+	} {
+		if err := client.Store.MsgSecrets.PutMessageSecret(ctx, m.chat, m.sender, m.id, make([]byte, 32)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sessionDB, err := sql.Open("sqlite3", "file:"+path+"?mode=ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sessionDB.Close()
+
+	var asked []messageRef
+	d := backfillDeps{
+		lids:    testLIDBook{},
+		b:       &backfiller{send: func(historyAnchor, int) (string, error) { return "REQ", nil }, logf: func(string, ...any) {}},
+		secrets: func(chats []string) ([]secretRef, error) { return sessionSecretRefs(sessionDB, chats) },
+		resend:  func(refs []messageRef) error { asked = append(asked, refs...); return nil },
+	}
+	resp, status := startBackfill(ctx, s, d, BackfillRequest{ChatJID: lid, MessageIDs: []string{"BRIDGE-SEND", "STORED"}})
+	if status != http.StatusOK || !resp.Success || resp.AskedByID != 4 {
+		t.Fatalf("%d %+v", status, resp)
+	}
+	keys := map[string]bool{}
+	for _, r := range asked {
+		k := client.BuildMessageKey(r.Chat, r.Sender, r.ID)
+		keys[fmt.Sprintf("%s %s %t", k.GetID(), k.GetRemoteJID(), k.GetFromMe())] = true
+	}
+	for _, want := range []string{
+		// Named by the caller: both addresses, both directions.
+		"BRIDGE-SEND " + lid + " true", "BRIDGE-SEND " + lid + " false",
+		"BRIDGE-SEND " + testContactPN.String() + " true", "BRIDGE-SEND " + testContactPN.String() + " false",
+		// From the session store, as whatsmeow recorded them.
+		"PHONE-REPLY " + lid + " true",
+		"THEIRS " + testContactPN.String() + " false",
+		// Quoted by a stored reply.
+		"QUOTED " + lid + " true", "QUOTED " + lid + " false",
+	} {
+		if !keys[want] {
+			t.Errorf("not asked: %s (asked %v)", want, keys)
+		}
+	}
+	for k := range keys {
+		if strings.HasPrefix(k, "STORED ") || strings.HasPrefix(k, "OTHER-CHAT ") || strings.HasPrefix(k, "REPLY ") {
+			t.Errorf("asked for %s", k)
+		}
+	}
+
+	// With nothing stored to count back from, asking by id still works.
+	asked = nil
+	resp, status = startBackfill(ctx, s, d, BackfillRequest{ChatJID: "100000000000005@lid", MessageIDs: []string{"LONE"}})
+	if status != http.StatusOK || !resp.Success || resp.AnchorMessageID != "" || len(asked) != 2 {
+		t.Errorf("no anchor: %d %+v %+v", status, resp, asked)
+	}
+	// A failed resend with no history to ask for is not a success.
+	d.resend = func([]messageRef) error { return errors.New("offline") }
+	if resp, status := startBackfill(ctx, s, d, BackfillRequest{ChatJID: "100000000000005@lid", MessageIDs: []string{"LONE"}}); resp.Success || status == http.StatusOK {
+		t.Errorf("failed resend: %d %+v", status, resp)
+	}
+}
+
+// The by-id request is the placeholder resend request whatsmeow sends for a
+// message it could not decrypt, keyed as the phone stores the message.
+func TestPlaceholderResendRequest(t *testing.T) {
+	client := newTestClient(t)
+	group := types.NewJID("120000000000000001", types.GroupServer)
+	msg := placeholderResendRequest(client, []messageRef{
+		{Chat: testContactLID, ID: "MINE"},
+		{Chat: testContactLID, Sender: testContactLID, ID: "THEIRS"},
+		{Chat: group, Sender: testContactLID, ID: "IN-GROUP"},
+	})
+	op := msg.GetProtocolMessage().GetPeerDataOperationRequestMessage()
+	if op.GetPeerDataOperationRequestType() != waE2E.PeerDataOperationRequestType_PLACEHOLDER_MESSAGE_RESEND {
+		t.Fatalf("type = %v", op.GetPeerDataOperationRequestType())
+	}
+	reqs := op.GetPlaceholderMessageResendRequest()
+	if len(reqs) != 3 {
+		t.Fatalf("%d keys", len(reqs))
+	}
+	if k := reqs[0].GetMessageKey(); k.GetID() != "MINE" || !k.GetFromMe() || k.GetRemoteJID() != testContactLID.String() {
+		t.Errorf("own key = %+v", k)
+	}
+	if k := reqs[1].GetMessageKey(); k.GetID() != "THEIRS" || k.GetFromMe() || k.GetParticipant() != "" {
+		t.Errorf("contact key = %+v", k)
+	}
+	if k := reqs[2].GetMessageKey(); k.GetFromMe() || k.GetParticipant() != testContactLID.String() || k.GetRemoteJID() != group.String() {
+		t.Errorf("group key = %+v", k)
+	}
+	if err := resendRequester(client)([]messageRef{{Chat: testContactLID, ID: "X"}}); err == nil {
+		t.Error("sent while not connected")
+	}
+}
+
+// A copy the phone sends back for a by-id request is stored as the message.
+func TestResentCopyIsStored(t *testing.T) {
+	s := newTestStore(t)
+	client := newTestClient(t)
+	evt := &events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: testContactLID, Sender: testOwnLID, IsFromMe: true},
+			ID:            "PHONE-REPLY",
+			Timestamp:     time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC),
+		},
+		Message:              &waProto.Message{Conversation: proto.String("later reply")},
+		UnavailableRequestID: "REQ",
+	}
+	if !handleMessage(client, s, evt, waLog.Noop) {
+		t.Fatal("not stored")
+	}
+	if r, ok := readMessage(t, s, "PHONE-REPLY"); !ok || r.content != "later reply" || !r.fromMe || r.chat != testContactLID.String() {
+		t.Errorf("stored %+v %t", r, ok)
 	}
 }
 
@@ -506,7 +695,7 @@ func TestHistoryRequestCarriesTheAnchor(t *testing.T) {
 		req.GetOnDemandMsgCount() != 50 || req.GetOldestMsgTimestampMS() != 1764576000 {
 		t.Errorf("request = %+v", req)
 	}
-	if err := historyRequestSender(client)(a, 50); err == nil {
+	if _, err := historyRequestSender(client)(a, 50); err == nil {
 		t.Error("sent while not connected")
 	}
 }
