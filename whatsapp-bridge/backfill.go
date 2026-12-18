@@ -36,8 +36,11 @@ package main
 //     next one sent or received), the ordinary backfill counts back across
 //     the gap from it.
 //
-// For a LID chat the request names the phone-number chat, as mautrix-whatsapp
-// does: the phone files its history by phone number.
+// The phone answers a history request only under the address it files the
+// chat under (the LID for a migrated contact, else the phone number), so the
+// first page of a direct chat is asked for under both; the answer names the
+// address the next pages use. Every request, every answer and every history
+// sync is logged by kind, count and request id (see logPeerProtocolMessage).
 
 import (
 	"context"
@@ -156,11 +159,13 @@ func (store *MessageStore) historyAnchorFor(chatJIDs []string, beforeID string) 
 type backfillJob struct {
 	pagesLeft int    // requests still to send after the one waiting
 	anchorID  string // the message the waiting request counts back from
-	requestID string // the waiting request's id, which its answer names
-	asked     time.Time
-	pages     int // answers received
-	received  int // messages the answers carried
-	stored    int // of those, stored
+	// requestIDs are the waiting requests, whose answers name them: the first
+	// page is asked for under each of the chat's addresses (see start).
+	requestIDs map[string]bool
+	asked      time.Time
+	pages      int // answers received
+	received   int // messages the answers carried
+	stored     int // of those, stored
 }
 
 // backfiller keeps the running backfills, one per chat, in memory.
@@ -172,6 +177,9 @@ type backfiller struct {
 	send func(anchor historyAnchor, count int) (string, error)
 	now  func() time.Time
 	logf func(format string, args ...any)
+	// afterFunc runs f after d (time.AfterFunc when nil), to log a request
+	// the phone never answered.
+	afterFunc func(d time.Duration, f func())
 }
 
 // backfills is the bridge's backfiller; main sets its send function once the
@@ -196,9 +204,57 @@ func (b *backfiller) log(format string, args ...any) {
 // errBackfillRunning is returned while a chat's backfill waits for an answer.
 var errBackfillRunning = errors.New("a backfill of this chat is already waiting for the phone")
 
-// start asks the phone for the first page of a chat's history before anchor.
-// chat is the JID the chat is stored under, which the answers are matched by.
-func (b *backfiller) start(chat string, anchor historyAnchor, pages int) error {
+// ask sends one request (b.mu held) and logs it.
+func (b *backfiller) ask(chat string, a historyAnchor) (string, error) {
+	id, err := b.send(a, backfillPageSize)
+	if err != nil {
+		b.log("Backfill of %s: sending the history request (chat as %s, before message %s, from me %t, at %s) failed: %v",
+			chat, addressKind(a.Chat), a.ID, a.FromMe, a.Time.UTC().Format(time.RFC3339), err)
+		return "", err
+	}
+	b.log("Backfill of %s: sent history request %s to the phone (chat as %s, %d messages before message %s, from me %t, at %s)",
+		chat, id, addressKind(a.Chat), backfillPageSize, a.ID, a.FromMe, a.Time.UTC().Format(time.RFC3339))
+	b.watch(chat, id)
+	return id, nil
+}
+
+// watch logs request id of chat when the phone has not answered it in time.
+func (b *backfiller) watch(chat, id string) {
+	after := b.afterFunc
+	if after == nil {
+		after = func(d time.Duration, f func()) { time.AfterFunc(d, f) }
+	}
+	after(backfillAnswerWait, func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if job, ok := b.jobs[chat]; ok && job.requestIDs[id] {
+			b.log("Backfill of %s: no answer from the phone to history request %s after %s",
+				chat, id, backfillAnswerWait)
+		}
+	})
+}
+
+// addressKind names the form of a chat address, for the log.
+func addressKind(j types.JID) string {
+	switch j.Server {
+	case types.HiddenUserServer:
+		return "LID"
+	case types.DefaultUserServer:
+		return "phone number"
+	default:
+		return j.Server
+	}
+}
+
+// start asks the phone for the first page of a chat's history before the
+// anchor, once for each of anchors (the same message under each address of
+// the chat: which one the phone files the chat under is not known before it
+// answers). chat is the JID the chat is stored under, which the answers are
+// matched by. It fails only when no request went out.
+func (b *backfiller) start(chat string, anchors []historyAnchor, pages int) error {
+	if len(anchors) == 0 {
+		return errors.New("no anchor")
+	}
 	if pages < 1 {
 		pages = 1
 	}
@@ -216,34 +272,59 @@ func (b *backfiller) start(chat string, anchor historyAnchor, pages int) error {
 	if job, ok := b.jobs[chat]; ok && b.clock().Sub(job.asked) < backfillAnswerWait {
 		return errBackfillRunning
 	}
-	id, err := b.send(anchor, backfillPageSize)
-	if err != nil {
-		return err
+	job := &backfillJob{pagesLeft: pages - 1, anchorID: anchors[0].ID, requestIDs: map[string]bool{}, asked: b.clock()}
+	b.jobs[chat] = job
+	var firstErr error
+	for _, a := range anchors {
+		id, err := b.ask(chat, a)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		job.requestIDs[id] = true
 	}
-	b.jobs[chat] = &backfillJob{pagesLeft: pages - 1, anchorID: anchor.ID, requestID: id, asked: b.clock()}
+	if len(job.requestIDs) == 0 {
+		delete(b.jobs, chat)
+		return firstErr
+	}
 	return nil
 }
 
 // answered takes an on-demand history answer for chat (the JID it was stored
-// under): received messages, stored of them, and the oldest it carried. While
-// pages are left and the answer reached further back, the next page is asked
-// for, anchored on that oldest message.
-func (b *backfiller) answered(chat string, received, stored int, oldest *historyAnchor) {
+// under) to request sessionID: received messages, stored of them, and the
+// oldest it carried. While pages are left and the answer reached further
+// back, the next page is asked for, anchored on that oldest message under the
+// address the phone answered with. An answer to a request the backfill no
+// longer waits for (the other address's, once one answered) is not counted.
+func (b *backfiller) answered(chat, sessionID string, received, stored int, oldest *historyAnchor) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	job, ok := b.jobs[chat]
-	if !ok {
+	if !ok || (sessionID != "" && !job.requestIDs[sessionID]) {
 		return
 	}
 	job.pages++
 	job.received += received
 	job.stored += stored
-	if job.pagesLeft <= 0 || received == 0 || oldest == nil || oldest.ID == job.anchorID {
+	b.log("Backfill of %s: answer to request %s carried %d messages, %d stored", chat, sessionID, received, stored)
+	if received == 0 || oldest == nil || oldest.ID == job.anchorID {
+		// This address had nothing; the other may still answer.
+		delete(job.requestIDs, sessionID)
+		if sessionID != "" && len(job.requestIDs) > 0 {
+			return
+		}
 		delete(b.jobs, chat)
 		b.log("Backfill of %s done: %d pages, %d messages received, %d stored", chat, job.pages, job.received, job.stored)
 		return
 	}
-	id, err := b.send(*oldest, backfillPageSize)
+	if job.pagesLeft <= 0 {
+		delete(b.jobs, chat)
+		b.log("Backfill of %s done: %d pages, %d messages received, %d stored", chat, job.pages, job.received, job.stored)
+		return
+	}
+	id, err := b.ask(chat, *oldest)
 	if err != nil {
 		delete(b.jobs, chat)
 		b.log("Backfill of %s stopped after %d pages: %v", chat, job.pages, err)
@@ -251,14 +332,14 @@ func (b *backfiller) answered(chat string, received, stored int, oldest *history
 	}
 	job.pagesLeft--
 	job.anchorID = oldest.ID
-	job.requestID = id
+	job.requestIDs = map[string]bool{id: true}
 	job.asked = b.clock()
 }
 
-// sessionAnswered ends the backfill still waiting on request sessionID once
-// the phone's answer to it is in: an answer that carried nothing for the chat
-// (the phone has no more, or does not know the anchor) names the request but
-// no conversation, and would otherwise leave the backfill waiting.
+// sessionAnswered ends waiting on request sessionID once the phone's answer
+// to it is in: an answer that carried nothing for the chat (the phone has no
+// more, or does not know the anchor under that address) names the request but
+// no conversation. The backfill ends once no request is left waiting.
 func (b *backfiller) sessionAnswered(sessionID string) {
 	if sessionID == "" {
 		return
@@ -266,12 +347,29 @@ func (b *backfiller) sessionAnswered(sessionID string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for chat, job := range b.jobs {
-		if job.requestID == sessionID {
+		if !job.requestIDs[sessionID] {
+			continue
+		}
+		delete(job.requestIDs, sessionID)
+		b.log("Backfill of %s: the answer to request %s carried nothing for the chat", chat, sessionID)
+		if len(job.requestIDs) == 0 {
 			delete(b.jobs, chat)
 			b.log("Backfill of %s done: the phone had nothing before message %s (%d pages, %d messages stored)",
 				chat, job.anchorID, job.pages, job.stored)
 		}
 	}
+}
+
+// waitingFor reports whether a backfill waits on request sessionID.
+func (b *backfiller) waitingFor(sessionID string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, job := range b.jobs {
+		if job.requestIDs[sessionID] {
+			return true
+		}
+	}
+	return false
 }
 
 // status describes a chat's running backfill, or "" when there is none.
@@ -310,15 +408,23 @@ func otherAddress(ctx context.Context, r lidResolver, chat types.JID) types.JID 
 	return types.EmptyJID
 }
 
-// historyRequestChat is the chat a history request names: the phone-number
-// chat for a LID chat when the number is known, as the phone files history.
-func historyRequestChat(ctx context.Context, r lidResolver, chat types.JID) types.JID {
-	if chat.Server == types.HiddenUserServer {
-		if pn := otherAddress(ctx, r, chat); !pn.IsEmpty() {
-			return pn
-		}
+// historyRequestChats are the addresses a history request for chat is sent
+// under. The phone files a direct chat under the address its history uses,
+// the LID for a migrated contact and the phone number for others, and
+// answers only a request that names it so; which one it is is not known
+// before it answers, so a direct chat with both is asked under both, the
+// phone number first (as mautrix-whatsapp does for a LID chat). The answer
+// names the address, and the next pages use it.
+func historyRequestChats(ctx context.Context, r lidResolver, chat types.JID) []types.JID {
+	other := otherAddress(ctx, r, chat)
+	switch {
+	case other.IsEmpty():
+		return []types.JID{chat}
+	case chat.Server == types.HiddenUserServer:
+		return []types.JID{other, chat}
+	default:
+		return []types.JID{chat, other}
 	}
-	return chat
 }
 
 // historyRequest is the on-demand history request for count messages before a.
@@ -388,9 +494,17 @@ func sessionSecretRefs(db *sql.DB, chats []string) ([]secretRef, error) {
 	return out, rows.Err()
 }
 
+// hasMessage reports whether a message is stored with its content. A
+// placeholder (a message the bridge could not decrypt or read) still counts
+// as missing: the phone's copy replaces it.
 func (store *MessageStore) hasMessage(id string) bool {
 	var one int
-	return store.db.QueryRow(`SELECT 1 FROM messages WHERE id = ? LIMIT 1`, id).Scan(&one) == nil
+	return store.db.QueryRow(`SELECT 1 FROM messages WHERE id = ? AND placeholder = 0 LIMIT 1`, id).Scan(&one) == nil
+}
+
+// byIDCounts says where the ids asked for by id came from, for the log.
+type byIDCounts struct {
+	given, secrets, secretsStored, quoted int
 }
 
 // missingMessageRefs lists the messages of a chat to ask the phone for by id,
@@ -402,9 +516,11 @@ func (store *MessageStore) hasMessage(id string) bool {
 //   - the messages whatsmeow recorded a secret for (secrets), newest first;
 //   - messages the chat's stored replies quote.
 //
-// chats are the chat's addresses, the stored one first.
-func (store *MessageStore) missingMessageRefs(chats []types.JID, ids []string, secrets []secretRef) ([]messageRef, error) {
+// A message stored only as a placeholder counts as missing. chats are the
+// chat's addresses, the stored one first.
+func (store *MessageStore) missingMessageRefs(chats []types.JID, ids []string, secrets []secretRef) ([]messageRef, byIDCounts, error) {
 	var out []messageRef
+	var n byIDCounts
 	seen := map[string]bool{}
 	take := func(id string) bool {
 		if id == "" || seen[id] || len(seen) >= fetchByIDMax || store.hasMessage(id) {
@@ -425,15 +541,24 @@ func (store *MessageStore) missingMessageRefs(chats []types.JID, ids []string, s
 	for _, id := range ids {
 		if take(strings.TrimSpace(id)) {
 			bothWays(strings.TrimSpace(id))
+			n.given++
 		}
 	}
 	for _, r := range secrets {
 		chat, err1 := types.ParseJID(r.Chat)
 		sender, err2 := types.ParseJID(r.Sender)
-		if err1 != nil || err2 != nil || !take(r.ID) {
+		if err1 != nil || err2 != nil {
+			continue
+		}
+		if store.hasMessage(r.ID) {
+			n.secretsStored++
+			continue
+		}
+		if !take(r.ID) {
 			continue
 		}
 		out = append(out, messageRef{Chat: chat, Sender: sender, ID: r.ID})
+		n.secrets++
 	}
 	if len(chats) > 0 {
 		args := make([]any, len(chats))
@@ -444,14 +569,14 @@ func (store *MessageStore) missingMessageRefs(chats []types.JID, ids []string, s
 			WHERE chat_jid IN (?`+strings.Repeat(", ?", len(chats)-1)+`) AND quoted_message_id IS NOT NULL AND quoted_message_id != ''
 			ORDER BY timestamp DESC`, args...)
 		if err != nil {
-			return out, err
+			return out, n, err
 		}
 		var quoted []string
 		for rows.Next() {
 			var id string
 			if err := rows.Scan(&id); err != nil {
 				rows.Close()
-				return out, err
+				return out, n, err
 			}
 			quoted = append(quoted, id)
 		}
@@ -459,10 +584,11 @@ func (store *MessageStore) missingMessageRefs(chats []types.JID, ids []string, s
 		for _, id := range quoted {
 			if take(id) {
 				bothWays(id)
+				n.quoted++
 			}
 		}
 	}
-	return out, nil
+	return out, n, nil
 }
 
 // placeholderResendRequest asks the phone for its copies of the given
@@ -486,8 +612,9 @@ func placeholderResendRequest(client *whatsmeow.Client, refs []messageRef) *waE2
 	}
 }
 
-// resendRequester sends placeholder resend requests, fetchByIDBatch keys each.
-func resendRequester(client *whatsmeow.Client) func([]messageRef) error {
+// resendRequester sends placeholder resend requests, fetchByIDBatch keys each,
+// and logs each request's id (which the phone's answer names).
+func resendRequester(client *whatsmeow.Client, logf func(string, ...any)) func([]messageRef) error {
 	return func(refs []messageRef) error {
 		if !client.IsConnected() {
 			return errors.New("not connected to WhatsApp")
@@ -495,10 +622,13 @@ func resendRequester(client *whatsmeow.Client) func([]messageRef) error {
 		for i := 0; i < len(refs); i += fetchByIDBatch {
 			batch := refs[i:min(i+fetchByIDBatch, len(refs))]
 			ctx, cancel := context.WithTimeout(context.Background(), backfillSendTimeout)
-			_, err := client.SendPeerMessage(ctx, placeholderResendRequest(client, batch))
+			resp, err := client.SendPeerMessage(ctx, placeholderResendRequest(client, batch))
 			cancel()
 			if err != nil {
 				return fmt.Errorf("asking the phone for messages by id: %w", err)
+			}
+			if logf != nil {
+				logf("Sent request %s to the phone for %d message keys by id", resp.ID, len(batch))
 			}
 		}
 		return nil
@@ -573,13 +703,16 @@ func startBackfill(ctx context.Context, store *MessageStore, d backfillDeps, req
 	var secrets []secretRef
 	if d.secrets != nil {
 		if secrets, err = d.secrets(jids); err != nil {
-			d.b.log("Reading message ids from the session store failed: %v", err)
+			d.b.log("Backfill of %s: reading message ids from the session store failed: %v", chat, err)
 		}
 	}
-	refs, err := store.missingMessageRefs(chats, req.MessageIDs, secrets)
+	refs, counts, err := store.missingMessageRefs(chats, req.MessageIDs, secrets)
 	if err != nil {
 		return BackfillResponse{Message: fmt.Sprintf("Error finding the chat's missing messages: %v", err)}, http.StatusInternalServerError
 	}
+	d.b.log("Backfill of %s: the session store knows %d message ids of the chat, %d of them stored; "+
+		"asking by id for %d given, %d from the session store, %d quoted (%d keys)",
+		chat, len(secrets), counts.secretsStored, counts.given, counts.secrets, counts.quoted, len(refs))
 	var notes []string
 	if len(refs) > 0 && d.resend != nil {
 		ids := map[string]bool{}
@@ -606,10 +739,15 @@ func startBackfill(ctx context.Context, store *MessageStore, d backfillDeps, req
 	default:
 		resp.AnchorMessageID = anchor.ID
 		resp.AnchorTime = anchor.Time.UTC().Format(time.RFC3339)
-		anchor.Chat = historyRequestChat(ctx, d.lids, anchor.Chat)
+		var anchors []historyAnchor
+		for _, c := range historyRequestChats(ctx, d.lids, chat) {
+			a := *anchor
+			a.Chat = c
+			anchors = append(anchors, a)
+		}
 		if s := d.b.status(chat.String()); s != "" {
 			notes = append(notes, "A backfill of this chat is already running: "+s+".")
-		} else if err := d.b.start(chat.String(), *anchor, pages); err != nil {
+		} else if err := d.b.start(chat.String(), anchors, pages); err != nil {
 			notes = append(notes, fmt.Sprintf("Could not ask the phone for history: %v.", err))
 		} else {
 			notes = append(notes, fmt.Sprintf("Asked the phone for up to %d messages (%d pages) before message %s of %s.",
@@ -648,13 +786,14 @@ func registerBackfillHandler(mux *http.ServeMux, client *whatsmeow.Client, store
 		d := backfillDeps{
 			b:       backfills,
 			secrets: func(chats []string) ([]secretRef, error) { return sessionSecretRefs(sessionDB, chats) },
-			resend:  resendRequester(client),
+			resend:  resendRequester(client, backfills.log),
 		}
 		if client != nil && client.Store != nil && client.Store.LIDs != nil {
 			d.lids = client.Store.LIDs
 		}
 		resp, status := startBackfill(r.Context(), store, d, req)
-		fmt.Println("Backfill requested", resp.Success, resp.ChatJID, resp.AskedByID)
+		backfills.log("Backfill requested for %s: success %t, %d messages asked for by id, anchor %q: %s",
+			resp.ChatJID, resp.Success, resp.AskedByID, resp.AnchorMessageID, resp.Message)
 		writeJSON(w, status, resp)
 	})
 }
