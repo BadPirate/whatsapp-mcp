@@ -45,32 +45,32 @@ class TestBridgeCalls:
     @patch("whatsapp.requests.post")
     def test_check_numbers(self, mock_post):
         import whatsapp
-        mock_post.return_value = reply(body={"success": True, "results": [{"query": "+31653275958", "is_on_whatsapp": True}]})
-        ok, body = whatsapp.check_numbers_on_whatsapp(["+31653275958"])
+        mock_post.return_value = reply(body={"success": True, "results": [{"query": "+31612345670", "is_on_whatsapp": True}]})
+        ok, body = whatsapp.check_numbers_on_whatsapp(["+31612345670"])
         assert ok and body["results"][0]["is_on_whatsapp"] is True
         assert mock_post.call_args[0][0].endswith("/contacts/check")
-        assert mock_post.call_args[1]["json"] == {"phones": ["+31653275958"]}
+        assert mock_post.call_args[1]["json"] == {"phones": ["+31612345670"]}
 
     @patch("whatsapp.requests.post")
     def test_check_numbers_bounds(self, mock_post):
         import whatsapp
         assert not whatsapp.check_numbers_on_whatsapp([])[0]
-        assert not whatsapp.check_numbers_on_whatsapp(["+31653275958"] * 21)[0]
+        assert not whatsapp.check_numbers_on_whatsapp(["+31612345670"] * 21)[0]
         mock_post.assert_not_called()
 
     @patch("whatsapp.requests.post")
     def test_set_contact_name(self, mock_post):
         import whatsapp
         mock_post.return_value = reply(body={"success": True, "message": "Named"})
-        assert whatsapp.set_contact_name("+31653275958", "Frela (water heater)") == (True, "Named")
+        assert whatsapp.set_contact_name("+31612345670", "Thermo (water heater)") == (True, "Named")
         assert mock_post.call_args[0][0].endswith("/contacts/set")
-        assert mock_post.call_args[1]["json"] == {"contact": "+31653275958", "name": "Frela (water heater)"}
+        assert mock_post.call_args[1]["json"] == {"contact": "+31612345670", "name": "Thermo (water heater)"}
 
     @patch("whatsapp.requests.post")
     def test_bridge_refusal_is_reported(self, mock_post):
         import whatsapp
         mock_post.return_value = reply(400, {"success": False, "message": "name is longer than 100 characters"})
-        ok, message = whatsapp.set_contact_name("+31653275958", "x" * 101)
+        ok, message = whatsapp.set_contact_name("+31612345670", "x" * 101)
         assert not ok and "100 characters" in message
 
     def test_set_contact_name_needs_a_contact(self):
@@ -85,18 +85,18 @@ class TestLocalNames:
         contacts = tmp_path / "whatsapp.db"
         conn = sqlite3.connect(messages)
         conn.execute("CREATE TABLE contact_names (jid TEXT PRIMARY KEY, name TEXT NOT NULL, updated_at TIMESTAMP)")
-        conn.execute("INSERT INTO contact_names (jid, name) VALUES ('31653275958@s.whatsapp.net', 'Frela (water heater)')")
+        conn.execute("INSERT INTO contact_names (jid, name) VALUES ('31612345670@s.whatsapp.net', 'Thermo (water heater)')")
         conn.commit(); conn.close()
         conn = sqlite3.connect(contacts)
         conn.execute("CREATE TABLE whatsmeow_contacts (their_jid TEXT, first_name TEXT, full_name TEXT, push_name TEXT, business_name TEXT)")
         conn.execute("CREATE TABLE whatsmeow_lid_map (lid TEXT, pn TEXT)")
-        conn.execute("INSERT INTO whatsmeow_contacts VALUES ('31653275958@s.whatsapp.net', '', 'Old Saved', 'Frela Verwarming', '')")
+        conn.execute("INSERT INTO whatsmeow_contacts VALUES ('31612345670@s.whatsapp.net', '', 'Old Saved', 'Thermo Heating', '')")
         conn.commit(); conn.close()
         monkeypatch.setattr(whatsapp, "MESSAGES_DB_PATH", str(messages))
         monkeypatch.setattr(whatsapp, "WHATSAPP_DB_PATH", str(contacts))
         monkeypatch.setattr(whatsapp, "_resolver_cache", (0.0, None))
         display_name, _, _ = whatsapp._make_resolvers()
-        assert display_name("31653275958@s.whatsapp.net", "31653275958") == "Frela (water heater)"
+        assert display_name("31612345670@s.whatsapp.net", "31612345670") == "Thermo (water heater)"
         assert display_name("999@s.whatsapp.net", "stored") == "stored"
 
     def test_old_bridge_without_the_table(self, tmp_path, monkeypatch):

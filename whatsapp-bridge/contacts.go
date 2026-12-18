@@ -92,7 +92,7 @@ func ensureContactTables(db *sql.DB) error {
 	return err
 }
 
-// normalizePhone turns "+31 6 5327-5958" into "+31653275958". It accepts
+// normalizePhone turns "+31 6 1234-5670" into "+31612345670". It accepts
 // spaces, dashes, dots and brackets between digits, and needs 6 to 15 digits
 // with no leading zero (an international number).
 func normalizePhone(s string) (string, error) {
@@ -105,7 +105,7 @@ func normalizePhone(s string) (string, error) {
 			digits.WriteRune(r)
 		case strings.ContainsRune(" -.()", r):
 		default:
-			return "", fmt.Errorf("%q is not a phone number: use international format such as +31653275958", s)
+			return "", fmt.Errorf("%q is not a phone number: use international format such as +31612345670", s)
 		}
 	}
 	d := digits.String()

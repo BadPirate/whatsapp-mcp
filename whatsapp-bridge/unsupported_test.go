@@ -134,16 +134,20 @@ func TestDescribeMessageNamesWrappedFields(t *testing.T) {
 func TestUnsupportedToRerequest(t *testing.T) {
 	s := newTestStore(t)
 	now := time.Now().UTC()
-	for _, chat := range []string{"125443579613358@lid", "31600000000@s.whatsapp.net", "1203630@g.us", "1@lid", "2@lid"} {
+	for _, chat := range []string{"100000000000004@lid", "31600000000@s.whatsapp.net", "1203630@g.us", "1@lid", "2@lid"} {
 		if err := s.StoreChat(chat, chat, now); err != nil {
 			t.Fatal(err)
 		}
 	}
-	s.StorePlaceholder("NEW", "125443579613358@lid", "125443579613358", "[unsupported message: placeholderMessage]", now.Add(-time.Hour), false)
+	s.StorePlaceholder("NEW", "100000000000004@lid", "100000000000004", "[unsupported message: placeholderMessage]", now.Add(-time.Hour), false)
 	s.StorePlaceholder("MINE", "31600000000@s.whatsapp.net", "31611111111", "[unsupported message]", now.Add(-2*time.Hour), true)
 	s.StorePlaceholder("GROUP", "1203630@g.us", "999", "[unsupported message]", now.Add(-time.Hour), false)
 	s.StorePlaceholder("OLD", "1@lid", "1", "[unsupported message]", now.Add(-40*24*time.Hour), false)
+	// A message that could not be decrypted is asked for too: the phone's copy
+	// is the only way back once whatsmeow's own retry is over.
 	s.StorePlaceholder("UNDEC", "2@lid", "2", "[message could not be decrypted yet]", now, false)
+	// A real message is not a placeholder.
+	s.StoreMessage("REAL", "2@lid", "2", "hello", now, false, "", "", "", nil, nil, nil, 0, "")
 
 	list, err := s.unsupportedToRerequest(now)
 	if err != nil {
@@ -153,14 +157,14 @@ func TestUnsupportedToRerequest(t *testing.T) {
 	for _, r := range list {
 		ids = append(ids, r.id)
 	}
-	if strings.Join(ids, ",") != "NEW,MINE" {
+	if strings.Join(ids, ",") != "UNDEC,NEW,MINE" {
 		t.Fatalf("ids = %v", ids)
 	}
-	if list[0].sender != types.NewJID("125443579613358", types.HiddenUserServer) {
-		t.Errorf("sender = %v", list[0].sender)
+	if list[1].sender != types.NewJID("100000000000004", types.HiddenUserServer) {
+		t.Errorf("sender = %v", list[1].sender)
 	}
-	if !list[1].sender.IsEmpty() {
-		t.Errorf("own message sender = %v, want empty (from me)", list[1].sender)
+	if !list[2].sender.IsEmpty() {
+		t.Errorf("own message sender = %v, want empty (from me)", list[2].sender)
 	}
 }
 

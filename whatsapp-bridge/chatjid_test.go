@@ -24,9 +24,9 @@ func (f fakePNtoLID) GetLIDForPN(_ context.Context, pn types.JID) (types.JID, er
 
 func TestCanonicalChatJID(t *testing.T) {
 	ctx := context.Background()
-	pn := types.NewJID("31629806991", types.DefaultUserServer)
-	lid := types.NewJID("239062275358755", types.HiddenUserServer)
-	r := fakePNtoLID{"31629806991": "239062275358755"}
+	pn := types.NewJID("31600000001", types.DefaultUserServer)
+	lid := types.NewJID("100000000000001", types.HiddenUserServer)
+	r := fakePNtoLID{"31600000001": "100000000000001"}
 
 	if got := canonicalChatJID(ctx, r, pn, types.EmptyJID); got != lid {
 		t.Errorf("mapped PN: got %v", got)
@@ -65,18 +65,18 @@ func newTestStore(t *testing.T) *MessageStore {
 func TestMergePNChats(t *testing.T) {
 	s := newTestStore(t)
 	t0 := time.Date(2026, 11, 12, 7, 47, 56, 0, time.UTC)
-	pn, lid := "31629806991@s.whatsapp.net", "239062275358755@lid"
-	if err := s.StoreChat(pn, "Cris", t0); err != nil {
+	pn, lid := "31600000001@s.whatsapp.net", "100000000000001@lid"
+	if err := s.StoreChat(pn, "Alex", t0); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.StoreChat(lid, "Cris", t0.Add(time.Hour)); err != nil {
+	if err := s.StoreChat(lid, "Alex", t0.Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	s.StoreMessage("OUT1", pn, "me", "hello from my phone", t0, true, "", "", "", nil, nil, nil, 0, "")
-	s.StoreMessage("IN1", lid, "239062275358755", "reply", t0.Add(time.Hour), false, "", "", "", nil, nil, nil, 0, "")
+	s.StoreMessage("IN1", lid, "100000000000001", "reply", t0.Add(time.Hour), false, "", "", "", nil, nil, nil, 0, "")
 	s.StoreMessage("IN1", pn, "x", "dup", t0, false, "", "", "", nil, nil, nil, 0, "")
 
-	n, err := s.mergePNChats(context.Background(), fakePNtoLID{"31629806991": "239062275358755"})
+	n, err := s.mergePNChats(context.Background(), fakePNtoLID{"31600000001": "100000000000001"})
 	if err != nil || n != 1 {
 		t.Fatalf("merge: n=%d err=%v", n, err)
 	}
@@ -114,7 +114,7 @@ func TestStoreChatKeepsNewestTime(t *testing.T) {
 // history sync payloads; the text must come out, as it does for its media.
 func TestExtractTextContentFromEveryShape(t *testing.T) {
 	text := &waProto.Message{ExtendedTextMessage: &waProto.ExtendedTextMessage{
-		Text:        proto.String("Hey Cris, Kevin here"),
+		Text:        proto.String("Hey Alex, Sam here"),
 		MatchedText: proto.String("https://example.com"),
 		ContextInfo: &waProto.ContextInfo{StanzaID: proto.String("Q1")},
 		Title:       proto.String("preview"),
@@ -122,18 +122,18 @@ func TestExtractTextContentFromEveryShape(t *testing.T) {
 		PreviewType: waProto.ExtendedTextMessage_NONE.Enum(),
 	}}
 	dsm := &waProto.Message{DeviceSentMessage: &waProto.DeviceSentMessage{
-		DestinationJID: proto.String("239062275358755@lid"),
+		DestinationJID: proto.String("100000000000001@lid"),
 		Message:        text,
 	}}
 	cases := map[string]struct {
 		msg  *waProto.Message
 		want string
 	}{
-		"device sent":              {dsm, "Hey Cris, Kevin here"},
+		"device sent":              {dsm, "Hey Alex, Sam here"},
 		"device sent conversation": {&waProto.Message{DeviceSentMessage: &waProto.DeviceSentMessage{Message: &waProto.Message{Conversation: proto.String("hi")}}}, "hi"},
-		"ephemeral device sent":    {&waProto.Message{EphemeralMessage: &waProto.FutureProofMessage{Message: dsm}}, "Hey Cris, Kevin here"},
-		"link preview":             {text, "Hey Cris, Kevin here"},
-		"edit of device sent":      {&waProto.Message{ProtocolMessage: &waProto.ProtocolMessage{Type: waProto.ProtocolMessage_MESSAGE_EDIT.Enum(), EditedMessage: dsm}}, "[edited] Hey Cris, Kevin here"},
+		"ephemeral device sent":    {&waProto.Message{EphemeralMessage: &waProto.FutureProofMessage{Message: dsm}}, "Hey Alex, Sam here"},
+		"link preview":             {text, "Hey Alex, Sam here"},
+		"edit of device sent":      {&waProto.Message{ProtocolMessage: &waProto.ProtocolMessage{Type: waProto.ProtocolMessage_MESSAGE_EDIT.Enum(), EditedMessage: dsm}}, "[edited] Hey Alex, Sam here"},
 		"buttons response":         {&waProto.Message{ButtonsResponseMessage: &waProto.ButtonsResponseMessage{Response: &waProto.ButtonsResponseMessage_SelectedDisplayText{SelectedDisplayText: "Yes"}}}, "Yes"},
 		"list response":            {&waProto.Message{ListResponseMessage: &waProto.ListResponseMessage{Title: proto.String("Option A")}}, "Option A"},
 	}
@@ -159,9 +159,9 @@ func TestHasUserVisiblePayload(t *testing.T) {
 func TestMergeKeepsRealMessageOverPlaceholder(t *testing.T) {
 	s := newTestStore(t)
 	t0 := time.Date(2026, 11, 12, 7, 47, 56, 0, time.UTC)
-	pn, lid := "31629806991@s.whatsapp.net", "239062275358755@lid"
-	s.StoreChat(pn, "Cris", t0)
-	s.StoreChat(lid, "239062275358755", t0)
+	pn, lid := "31600000001@s.whatsapp.net", "100000000000001@lid"
+	s.StoreChat(pn, "Alex", t0)
+	s.StoreChat(lid, "100000000000001", t0)
 	s.StoreMessage("M1", pn, "me", "the real text", t0, true, "", "", "", nil, nil, nil, 0, "Q1")
 	if err := s.StorePlaceholder("M1", lid, "me", "[message could not be decrypted yet]", t0, true); err != nil {
 		t.Fatal(err)
@@ -170,7 +170,7 @@ func TestMergeKeepsRealMessageOverPlaceholder(t *testing.T) {
 	s.StoreMessage("M2", lid, "x", "real lid", t0, false, "", "", "", nil, nil, nil, 0, "")
 	s.StorePlaceholder("M2", pn, "x", "[unsupported message]", t0, false)
 
-	if _, err := s.mergePNChats(context.Background(), fakePNtoLID{"31629806991": "239062275358755"}); err != nil {
+	if _, err := s.mergePNChats(context.Background(), fakePNtoLID{"31600000001": "100000000000001"}); err != nil {
 		t.Fatal(err)
 	}
 	var content string
@@ -186,7 +186,7 @@ func TestMergeKeepsRealMessageOverPlaceholder(t *testing.T) {
 	}
 	var name string
 	s.db.QueryRow(`SELECT name FROM chats WHERE jid=?`, lid).Scan(&name)
-	if name != "Cris" {
+	if name != "Alex" {
 		t.Errorf("digit-only LID name should give way to the PN chat's: %q", name)
 	}
 }
@@ -250,14 +250,14 @@ func TestPlumbingIsNotAUserVisibleMessage(t *testing.T) {
 // it under the owner's own address; the phone's own destination names the
 // contact. Built the way whatsmeow delivers it (events.Message.UnwrapRaw).
 func TestFromMePhoneMessageGoesToTheContactsChat(t *testing.T) {
-	own := types.NewJID("31629806991", types.DefaultUserServer)
-	ownLID := types.NewJID("225473703464998", types.HiddenUserServer)
-	bas := types.NewJID("95017611882721", types.HiddenUserServer)
-	r := fakePNtoLID{"31629806991": "225473703464998"}
+	own := types.NewJID("31600000001", types.DefaultUserServer)
+	ownLID := types.NewJID("100000000000002", types.HiddenUserServer)
+	bas := types.NewJID("100000000000003", types.HiddenUserServer)
+	r := fakePNtoLID{"31600000001": "100000000000002"}
 
 	raw := &waProto.Message{DeviceSentMessage: &waProto.DeviceSentMessage{
 		DestinationJID: proto.String(bas.String()),
-		Message:        &waProto.Message{Conversation: proto.String("Maandag is goed")},
+		Message:        &waProto.Message{Conversation: proto.String("Monday works")},
 	}}
 	evt := (&events.Message{
 		Info: types.MessageInfo{MessageSource: types.MessageSource{
@@ -265,7 +265,7 @@ func TestFromMePhoneMessageGoesToTheContactsChat(t *testing.T) {
 		}},
 		RawMessage: raw,
 	}).UnwrapRaw()
-	if got := extractTextContent(evt.Message); got != "Maandag is goed" {
+	if got := extractTextContent(evt.Message); got != "Monday works" {
 		t.Fatalf("text: %q", got)
 	}
 

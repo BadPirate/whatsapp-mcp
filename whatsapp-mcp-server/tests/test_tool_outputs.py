@@ -38,6 +38,7 @@ CALLS = {
     "list_contacts": {"query": "Sien", "limit": 5},
     "check_whatsapp_numbers": {"phone_numbers": ["+31612345678"]},
     "set_contact_name": {"contact": "+31612345678", "name": "Sien (buren)"},
+    "request_chat_history": {"chat_jid": DM, "pages": 2},
 }
 
 # Lookups that find nothing return None; that must not be an error either.
