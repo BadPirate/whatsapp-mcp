@@ -87,7 +87,7 @@ def check_whatsapp_numbers(
 
     Args:
         phone_numbers: 1 to 20 numbers in international format with the country code,
-            such as "+31653275958" (spaces, dashes and brackets are ignored)
+            such as "+31612345670" (spaces, dashes and brackets are ignored)
     """
     success, body = whatsapp_check_numbers(phone_numbers)
     if not success:
@@ -103,9 +103,9 @@ def set_contact_name(contact: str, name: str) -> Dict[str, Any]:
     address book or WhatsApp: the person's phone never sees it. Use an empty name to remove it.
 
     Args:
-        contact: A phone number in international format ("+31653275958") or a person's JID
-            ("31653275958@s.whatsapp.net" or "...@lid"); groups cannot be named here
-        name: The name to show, at most 100 characters (for example "Frela (water heater)");
+        contact: A phone number in international format ("+31612345670") or a person's JID
+            ("31612345670@s.whatsapp.net" or "...@lid"); groups cannot be named here
+        name: The name to show, at most 100 characters (for example "Thermo (water heater)");
             exactly empty to remove the local name; a name of only white space is refused
     """
     success, status_message = whatsapp_set_contact_name(contact, name)

@@ -62,7 +62,7 @@ class PlaceholderAndPnTests(unittest.TestCase):
             "is_from_me BOOLEAN, media_type TEXT, quoted_message_id TEXT"
             + (", placeholder INTEGER NOT NULL DEFAULT 0" if placeholder_col else "")
             + ", PRIMARY KEY (id, chat_jid))")
-        conn.execute("INSERT INTO chats VALUES ('239@lid', 'Cris', '2026-11-12 08:00:00+00:00')")
+        conn.execute("INSERT INTO chats VALUES ('239@lid', 'Alex', '2026-11-12 08:00:00+00:00')")
         conn.execute("INSERT INTO messages (id, chat_jid, sender, content, timestamp, is_from_me) "
                      "VALUES ('R', '239@lid', 'me', 'real words', '2026-11-12 07:00:00+00:00', 1)")
         if placeholder_col:
