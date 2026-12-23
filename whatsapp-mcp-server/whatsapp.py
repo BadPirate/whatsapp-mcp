@@ -65,6 +65,11 @@ def _spool_root() -> str:
 MAX_MEDIA_BYTES = int(os.environ.get("WHATSAPP_MAX_MEDIA_BYTES", str(64 * 1024 * 1024)))
 
 
+# The bridge refuses an album outside these bounds too (album.go).
+ALBUM_MIN_IMAGES = 2
+ALBUM_MAX_IMAGES = 30
+
+
 class MediaInputError(ValueError):
     """The media arguments are unusable; the message is shown to the caller."""
 
@@ -1125,6 +1130,47 @@ def send_file_full(recipient: str, media_path: str = "", caption: str = "", medi
         return False, f"Request error: {str(e)}", ""
     except Exception as e:
         return False, f"Unexpected error: {str(e)}", ""
+
+
+def send_album(recipient: str, files: List[dict], caption: str = "") -> Tuple[bool, dict]:
+    """Send several images as one album. Each file is a dict with media_path or media_base64
+    (and optional filename, mime_type). Returns (success, answer): the answer has message and,
+    for what was sent, message_id (the album's header) and message_ids (its images)."""
+    try:
+        if not recipient:
+            return False, {"message": "Recipient must be provided"}
+        if not ALBUM_MIN_IMAGES <= len(files) <= ALBUM_MAX_IMAGES:
+            return False, {"message": f"An album takes {ALBUM_MIN_IMAGES} to {ALBUM_MAX_IMAGES} images, got {len(files)}"}
+        with contextlib.ExitStack() as spooled:
+            paths = []
+            for i, f in enumerate(files, 1):
+                try:
+                    path = spooled.enter_context(_media_source(
+                        f.get("media_path") or "", f.get("media_base64") or "",
+                        f.get("filename") or "", f.get("mime_type") or ""))
+                except MediaInputError as e:
+                    return False, {"message": f"Image {i}: {e}"}
+                if not _inside_media_dir(path):
+                    return False, {"message": f"Image {i}: media path must be an absolute path inside WHATSAPP_MEDIA_DIR"}
+                if not os.path.isfile(path):
+                    return False, {"message": f"Image {i}: media file not found: {path}"}
+                paths.append(path)
+            response = _post(f"{WHATSAPP_API_BASE_URL}/album",
+                             {"recipient": recipient, "media_paths": paths, "caption": caption})
+        try:
+            body = response.json()
+        except ValueError:
+            return False, {"message": f"Error: HTTP {response.status_code} - {response.text}"}
+        # A failure can come after some images went out: keep their ids.
+        answer = {"message": body.get("message", f"HTTP {response.status_code}")}
+        answer.update({k: body[k] for k in ("message_id", "message_ids") if body.get(k)})
+        return response.status_code == 200 and body.get("success", False), answer
+    except requests.Timeout:
+        return False, {"message": "Timed out waiting for the WhatsApp bridge. The album may still be sent, so check the chat before retrying."}
+    except requests.RequestException as e:
+        return False, {"message": f"Request error: {str(e)}"}
+    except Exception as e:
+        return False, {"message": f"Unexpected error: {str(e)}"}
 
 
 def _send_to_bridge(payload: dict) -> Tuple[bool, str, str]:
