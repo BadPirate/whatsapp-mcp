@@ -5,7 +5,7 @@ from urllib.parse import quote
 from typing import Annotated, List, Dict, Any, Optional
 from mcp.server.mcpserver import MCPServer
 from mcp.types import BlobResourceContents, CallToolResult, EmbeddedResource, TextContent, ToolAnnotations
-from pydantic import Field
+from pydantic import BaseModel, Field
 from whatsapp import Chat, Contact, MessageContext
 from whatsapp import (
     search_contacts as whatsapp_search_contacts,
@@ -18,9 +18,12 @@ from whatsapp import (
     get_message_context as whatsapp_get_message_context,
     send_message_full as whatsapp_send_message,
     send_file_full as whatsapp_send_file,
+    send_album as whatsapp_send_album,
     send_audio_message_full as whatsapp_audio_voice_message,
     download_media as whatsapp_download_media,
     read_downloaded_media,
+    ALBUM_MAX_IMAGES,
+    ALBUM_MIN_IMAGES,
     MediaInputError,
     react_to_message as whatsapp_react_to_message,
     edit_message as whatsapp_edit_message,
@@ -358,6 +361,40 @@ def send_file(
         recipient, media_path or "", caption, media_base64 or "", filename or "", mime_type or ""
     )
     return _sent(success, status_message, message_id)
+
+class AlbumImage(BaseModel):
+    """One image of an album: exactly one of media_path and media_base64."""
+
+    media_path: Optional[str] = Field(None, description="The absolute path to the image, inside the bridge's media folder")
+    media_base64: Optional[str] = Field(None, description="The image's content as standard base64, such as a file handle a gateway puts in")
+    filename: Optional[str] = Field(None, description="With media_base64: optional, the file's name with its extension")
+    mime_type: Optional[str] = Field(None, description="With media_base64: optional, the file's type (for example \"image/jpeg\")")
+
+
+@send_tool()
+def send_album(
+    recipient: str,
+    images: Annotated[List[AlbumImage], Field(min_length=ALBUM_MIN_IMAGES, max_length=ALBUM_MAX_IMAGES)],
+    caption: str = "",
+) -> Dict[str, Any]:
+    """Send 2 to 30 images as one WhatsApp album, grouped the way the phone app groups them. For group messages use the JID.
+
+    Only JPEG, PNG, GIF and WebP images; use send_file for a single image or any other file.
+
+    Args:
+        recipient: The recipient - either a phone number with country code but no + or other symbols,
+                 or a JID (e.g., "123456789@s.whatsapp.net" or a group JID like "123456789@g.us")
+        images: The images in the order to show them, each given like send_file's file: media_path or
+                 media_base64 (exactly one), and with media_base64 optionally filename and mime_type.
+        caption: Optional text for the album (default empty). WhatsApp keeps it on the first image.
+
+    Returns:
+        A dictionary containing success status, a status message and, for what was sent, message_id (the
+        album itself) and message_ids (its images, in order). When success is false but message_ids is
+        there, part of the album was sent: do not send the whole album again.
+    """
+    success, answer = whatsapp_send_album(recipient, [i.model_dump() for i in images], caption)
+    return {"success": success, **answer}
 
 @send_tool()
 def send_audio_message(
