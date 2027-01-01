@@ -33,6 +33,7 @@ CALLS = {
     "download_media": {"message_id": "M1", "chat_jid": CHAT},
     "send_message": {"recipient": CHAT, "message": "hi @31612345678", "mentions": ["31612345678"]},
     "send_file": {"recipient": CHAT, "media_path": "PHOTO", "caption": "look"},
+    "send_album": {"recipient": CHAT, "images": [{"media_path": "PHOTO"}, {"media_base64": "/9j/4AAQ"}], "caption": "look"},
     "send_audio_message": {"recipient": CHAT, "media_path": "VOICE"},
     "react_to_message": {"message_id": "M1", "chat_jid": CHAT, "emoji": "👍"},
     "list_contacts": {"query": "Sien", "limit": 5},
@@ -80,11 +81,13 @@ def server(tmp_path, monkeypatch):
     (media / "photo.jpg").write_bytes(b"jpg")
     (media / "voice.ogg").write_bytes(b"ogg")
     CALLS["send_file"]["media_path"] = str(media / "photo.jpg")
+    CALLS["send_album"]["images"][0]["media_path"] = str(media / "photo.jpg")
     CALLS["send_audio_message"]["media_path"] = str(media / "voice.ogg")
 
     monkeypatch.setattr(whatsapp, "MESSAGES_DB_PATH", str(db))
     monkeypatch.setattr(whatsapp, "WHATSAPP_DB_PATH", str(tmp_path / "missing.db"))
     monkeypatch.setattr(whatsapp, "MEDIA_DIR", str(media))
+    monkeypatch.setattr(whatsapp, "SPOOL_DIR", str(tmp_path / "spool"))
     monkeypatch.setattr(whatsapp, "BRIDGE_TOKEN", "t" * 32)
     bridge = Mock(status_code=200, json=lambda: {"success": True, "message": "ok", "path": "/tmp/x.jpg"})
     monkeypatch.setattr(whatsapp.requests, "post", Mock(return_value=bridge))
