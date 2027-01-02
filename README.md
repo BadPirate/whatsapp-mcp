@@ -190,8 +190,9 @@ Without this setup, you'll likely run into errors like:
 The bridge's REST API is locked down. It refuses to start unless the bridge and the MCP server share a secret, and it only sends files from one folder.
 
 - `WHATSAPP_BRIDGE_TOKEN`: a random secret of at least 32 characters. Set the same value for the bridge and for the MCP server. Every request must carry it in an `X-Bridge-Token` header. Generate one with `head -c 32 /dev/urandom | base64`.
-- `WHATSAPP_MEDIA_DIR`: the only directory `send_file` and `send_audio_message` may read a `media_path` from. A `media_path` is refused when it is unset; `media_base64` works without it.
+- `WHATSAPP_MEDIA_DIR`: the only directory `send_file`, `send_album` and `send_audio_message` may read a `media_path` from. A `media_path` is refused when it is unset; `media_base64` works without it.
 - `send_file` and `send_audio_message` also take the file as `media_base64` (with an optional `filename` and `mime_type`) instead of `media_path`, exactly one of the two. Without a name or type, the type of a picture, video, audio file or PDF is read from its first bytes, so a gateway's file handle (such as PCP's `{"$result": id}`, which arrives as base64) can be passed as it is. The bytes are written to a private temp folder (`WHATSAPP_SPOOL_DIR`, default `<tmp>/whatsapp-mcp-spool`, which the bridge allows beside `WHATSAPP_MEDIA_DIR`; the container's entrypoint sets it for both), sent, and removed. This needs no `WHATSAPP_MEDIA_DIR`. `WHATSAPP_MAX_MEDIA_BYTES` (default 64 MiB, decoded) bounds the size. Over streamable HTTP (`http_main.py`), the request body limit follows it (the base64 of that size plus 1 MiB, where the MCP SDK's own default of 4 MiB answers a phone photo with HTTP 413); `MCP_MAX_REQUEST_BYTES` overrides it. The send tools answer with `message_id` when the bridge reports one.
+- `send_album` takes each image the same way. The request body limit covers the whole album, so raise `MCP_MAX_REQUEST_BYTES` to send many large photos as `media_base64` in one call.
 - The API listens on `127.0.0.1` only, and only accepts `Content-Type: application/json`.
 - Downloaded media filenames and chat IDs are sanitised, so a sender cannot write outside `store/`.
 - Message text is stripped of control characters before it is printed to the terminal.
@@ -207,7 +208,7 @@ curl -s -X POST http://127.0.0.1:8080/api/download \
 
 ### Read-only mode
 
-Set `WHATSAPP_MCP_READ_ONLY=1` in the MCP server's environment to remove the tools that send messages (`send_message`, `send_file`, `send_audio_message`, `react_to_message`) and `set_contact_name`. The model can then still search and read your messages, but cannot send anything, which removes the exfiltration path of a prompt injection hidden in a received message:
+Set `WHATSAPP_MCP_READ_ONLY=1` in the MCP server's environment to remove the tools that send messages (`send_message`, `send_file`, `send_album`, `send_audio_message`, `react_to_message`) and `set_contact_name`. The model can then still search and read your messages, but cannot send anything, which removes the exfiltration path of a prompt injection hidden in a received message:
 
 ```json
 {
@@ -258,6 +259,7 @@ Claude can access the following tools to interact with WhatsApp:
 - **get_message_context**: Retrieve context around a specific message
 - **send_message**: Send a WhatsApp message to a specified phone number or group JID
 - **send_file**: Send a file (image, video, raw audio, document) to a specified recipient
+- **send_album**: Send 2 to 30 images (JPEG, PNG, GIF, WebP) as one album with an optional caption (bridge `POST /api/album`)
 - **send_audio_message**: Send an audio file as a WhatsApp voice message (requires the file to be an .ogg opus file or ffmpeg must be installed)
 - **download_media**: Download media from a WhatsApp message and get the file itself (and its local path)
 - **edit_message**: Edit one of your own text messages, within WhatsApp's 20 minutes (bridge `POST /api/edit`); the stored history gets the new text. Annotated as a change that destroys nothing
@@ -266,7 +268,7 @@ Claude can access the following tools to interact with WhatsApp:
 
 ### Missing messages
 
-Every message is stored in `store/messages.db` as it goes by: what you receive, what you send from your phone or another linked device, and what you send through this server (`send_message`, `send_file`, `send_audio_message`, `react_to_message`; WhatsApp does not echo those back to the bridge, so the bridge stores them itself). A message is acknowledged to WhatsApp only once it is stored, so one the database could not take is delivered again on the next connection. A message the bridge could not decrypt is asked for from your phone.
+Every message is stored in `store/messages.db` as it goes by: what you receive, what you send from your phone or another linked device, and what you send through this server (`send_message`, `send_file`, `send_album`, `send_audio_message`, `react_to_message`; WhatsApp does not echo those back to the bridge, so the bridge stores them itself). A message is acknowledged to WhatsApp only once it is stored, so one the database could not take is delivered again on the next connection. A message the bridge could not decrypt is asked for from your phone.
 
 Messages from before that, from the first sync after pairing, or from while the bridge was offline for long can still be missing. `request_chat_history` (the bridge's `POST /api/backfill`) asks your phone for them two ways at once, and stores both sides as the answers arrive, filling the gaps without duplicating what is there. Your phone must be online; the answers take a minute or so.
 
@@ -300,6 +302,7 @@ The MCP server supports both sending and receiving various media types:
 You can send various media types to your WhatsApp contacts:
 
 - **Images, Videos, Documents**: Use the `send_file` tool to share any supported media type.
+- **Albums**: Use the `send_album` tool to send several images grouped as one message.
 - **Voice Messages**: Use the `send_audio_message` tool to send audio files as playable WhatsApp voice messages.
   - For optimal compatibility, audio files should be in `.ogg` Opus format.
   - With FFmpeg installed, the system will automatically convert other audio formats (MP3, WAV, etc.) to the required format.

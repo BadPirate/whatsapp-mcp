@@ -1,3 +1,9 @@
+# Builds the image, pushes it as its commit, attests its build provenance and
+# only then moves `latest` to it. To check an image:
+#
+#   gh attestation verify oci://ghcr.io/badpirate/whatsapp-mcp:latest \
+#     --repo BadPirate/whatsapp-mcp --source-ref refs/heads/pcp
+
 name: Image
 
 on:
@@ -7,11 +13,19 @@ on:
 
 permissions:
   contents: read
-  packages: write
+
+env:
+  IMAGE: ghcr.io/badpirate/whatsapp-mcp
 
 jobs:
   image:
     runs-on: ubuntu-latest
+    # id-token and attestations: to sign the provenance and to store it.
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v6
       - uses: docker/setup-buildx-action@v3
@@ -20,14 +34,28 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/build-push-action@v6
+      - id: build
+        uses: docker/build-push-action@v6
         with:
           context: .
           file: Containerfile
           push: true
-          tags: |
-            ghcr.io/badpirate/whatsapp-mcp:${{ github.sha }}
-            ghcr.io/badpirate/whatsapp-mcp:latest
+          tags: ${{ env.IMAGE }}:${{ github.sha }}
           labels: |
             org.opencontainers.image.source=https://github.com/BadPirate/whatsapp-mcp
             org.opencontainers.image.revision=${{ github.sha }}
+      - name: Attest the build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+          # A storage record would need one more permission.
+          create-storage-record: false
+      # Only from pcp: whoever follows `latest` checks for that branch.
+      # --prefer-index=false keeps the digest that was attested.
+      - name: Move latest to the attested image
+        if: github.ref == 'refs/heads/pcp'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: docker buildx imagetools create --prefer-index=false --tag "$IMAGE:latest" "$IMAGE@$DIGEST"

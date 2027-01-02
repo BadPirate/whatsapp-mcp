@@ -798,31 +798,46 @@ func attachContextInfo(msg *waProto.Message, text string, ctxInfo *waProto.Conte
 	}
 }
 
+// parseRecipient turns a JID or a bare phone number into a JID.
+func parseRecipient(recipient string) (types.JID, error) {
+	if strings.Contains(recipient, "@") {
+		return types.ParseJID(recipient)
+	}
+	return types.NewJID(recipient, types.DefaultUserServer), nil
+}
+
+// imageMimeTypes are the file extensions sent as an image, not as a document.
+var imageMimeTypes = map[string]string{
+	"jpg":  "image/jpeg",
+	"jpeg": "image/jpeg",
+	"png":  "image/png",
+	"gif":  "image/gif",
+	"webp": "image/webp",
+}
+
+// newImageMessage is the message for an image uploaded to WhatsApp.
+func newImageMessage(resp whatsmeow.UploadResponse, mimeType, caption string) *waProto.ImageMessage {
+	return &waProto.ImageMessage{
+		Caption:       proto.String(caption),
+		Mimetype:      proto.String(mimeType),
+		URL:           &resp.URL,
+		DirectPath:    &resp.DirectPath,
+		MediaKey:      resp.MediaKey,
+		FileEncSHA256: resp.FileEncSHA256,
+		FileSHA256:    resp.FileSHA256,
+		FileLength:    &resp.FileLength,
+	}
+}
+
 // Function to send a WhatsApp message
 func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, recipient string, message string, mediaPath string, replyToMessageID string, replyToSenderJID string, mentions []string) (bool, string, string) {
 	if !client.IsConnected() {
 		return false, "Not connected to WhatsApp", ""
 	}
 
-	// Create JID for recipient
-	var recipientJID types.JID
-	var err error
-
-	// Check if recipient is a JID
-	isJID := strings.Contains(recipient, "@")
-
-	if isJID {
-		// Parse the JID string
-		recipientJID, err = types.ParseJID(recipient)
-		if err != nil {
-			return false, fmt.Sprintf("Error parsing JID: %v", err), ""
-		}
-	} else {
-		// Create JID from phone number
-		recipientJID = types.JID{
-			User:   recipient,
-			Server: "s.whatsapp.net", // For personal chats
-		}
+	recipientJID, err := parseRecipient(recipient)
+	if err != nil {
+		return false, fmt.Sprintf("Error parsing JID: %v", err), ""
 	}
 
 	msg := &waProto.Message{}
@@ -849,18 +864,9 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 		// Handle different media types
 		switch fileExt {
 		// Image types
-		case "jpg", "jpeg":
+		case "jpg", "jpeg", "png", "gif", "webp":
 			mediaType = whatsmeow.MediaImage
-			mimeType = "image/jpeg"
-		case "png":
-			mediaType = whatsmeow.MediaImage
-			mimeType = "image/png"
-		case "gif":
-			mediaType = whatsmeow.MediaImage
-			mimeType = "image/gif"
-		case "webp":
-			mediaType = whatsmeow.MediaImage
-			mimeType = "image/webp"
+			mimeType = imageMimeTypes[fileExt]
 
 		// Audio types
 		case "ogg":
@@ -899,16 +905,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 		// Create the appropriate message type based on media type
 		switch mediaType {
 		case whatsmeow.MediaImage:
-			msg.ImageMessage = &waProto.ImageMessage{
-				Caption:       proto.String(message),
-				Mimetype:      proto.String(mimeType),
-				URL:           &resp.URL,
-				DirectPath:    &resp.DirectPath,
-				MediaKey:      resp.MediaKey,
-				FileEncSHA256: resp.FileEncSHA256,
-				FileSHA256:    resp.FileSHA256,
-				FileLength:    &resp.FileLength,
-			}
+			msg.ImageMessage = newImageMessage(resp, mimeType, message)
 		case whatsmeow.MediaAudio:
 			// Handle ogg audio files
 			var seconds uint32 = 30 // Default fallback
@@ -1505,6 +1502,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, sessi
 	// Handler for downloading media
 	registerReactHandler(mux, client, messageStore)
 	registerEditHandlers(mux, client, messageStore)
+	registerAlbumHandler(mux, client, messageStore)
 	registerContactHandlers(mux, client, messageStore)
 	registerBackfillHandler(mux, client, messageStore, sessionDB)
 
